@@ -515,7 +515,7 @@ pub fn render_preview_bitmap(
             );
             Some(bitmap)
         }
-        CastMemberType::FilmLoop(loop_member) => {
+        CastMemberType::FilmLoop(_loop_member) => {
             // FilmLoopInfo's four leading fields are the member's RECT in Mac
             // order, not a position and a size: `width`/`height` hold its RIGHT
             // and BOTTOM edges. Reading them as a size gave a measured credits
@@ -1750,7 +1750,7 @@ fn render_filmloop_from_channel_data(
                     }
                 }
             }
-            CastMemberType::FilmLoop(inner_film_loop) => {
+            CastMemberType::FilmLoop(_inner_film_loop) => {
                 // Nested filmloop child: render the inner filmloop into its
                 // own bitmap at its natural size, then composite onto the
                 // parent filmloop's working bitmap using the resolved

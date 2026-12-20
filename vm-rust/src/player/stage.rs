@@ -269,7 +269,7 @@ pub fn get_stage_prop(player: &mut DirPlayer, prop: Symbol) -> Result<Datum, Scr
                     snapshot = Some(renderer.capture_stage_bitmap(player));
                 }
             });
-            let mut snapshot = snapshot.unwrap_or_else(|| {
+            let snapshot = snapshot.unwrap_or_else(|| {
                 let layout = stage_layout(player);
                 let w = layout.stage_rect[2] - layout.stage_rect[0];
                 let h = layout.stage_rect[3] - layout.stage_rect[1];
