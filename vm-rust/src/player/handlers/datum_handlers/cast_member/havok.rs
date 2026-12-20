@@ -1986,6 +1986,13 @@ impl HavokPhysicsMemberHandlers {
         // shifts every later body out from under them — `reindex_after_body_removal`
         // repairs that. Springs / dashpots / hinges reference bodies by NAME and
         // need no fixup.
+        let rock_body_name = match &arg {
+            Datum::String(name) if name.starts_with("x_all_roccia_") => Some(name.as_str()),
+            _ => None,
+        };
+        let rock_body_count_before = rock_body_name.map(|name| {
+            havok.state.rigid_bodies.iter().filter(|rb| rb.name.as_str() == name).count()
+        });
         let removed: Vec<usize> = match &arg {
             Datum::String(name) => {
                 let target = Symbol::from_str(name.as_str());
@@ -2012,6 +2019,13 @@ impl HavokPhysicsMemberHandlers {
             _ => Vec::new(),
         };
         reindex_after_body_removal(&mut havok.state, &removed);
+        if let (Some(name), Some(count_before)) = (rock_body_name, rock_body_count_before) {
+            let count_after = havok.state.rigid_bodies.iter().filter(|rb| rb.name.as_str() == name).count();
+            crate::utils::log_i(&format!(
+                "[DIRPLAYER-ROCK] deleteRigidBody body={} member=({}, {}) count_before={} count_after={}",
+                name, member_ref.cast_lib, member_ref.cast_member, count_before, count_after
+            ));
+        }
         Ok(DatumRef::Void)
     }
 

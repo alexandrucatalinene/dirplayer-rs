@@ -3641,11 +3641,26 @@ impl Shockwave3dObjectDatumHandlers {
                     let member_ref = CastMemberRef { cast_lib: s3d_ref.cast_lib, cast_member: s3d_ref.cast_member };
                     if let Some(member) = player.movie.cast_manager.find_mut_member_by_ref(&member_ref) {
                         if let Some(w3d) = member.member_type.as_shockwave3d_mut() {
-                            w3d.runtime_state.detached_nodes.insert(s3d_ref.name.clone());
+                            let is_rock_model = s3d_ref.name.as_str().starts_with("all_roccia_");
+                            let node_state = if is_rock_model {
+                                w3d.parsed_scene.as_ref().and_then(|scene| {
+                                    scene.nodes.iter().find(|node| node.name == s3d_ref.name)
+                                        .map(|node| format!("parent={}", node.parent_name.as_str()))
+                                }).unwrap_or_else(|| "node_missing".to_string())
+                            } else {
+                                String::new()
+                            };
+                            let newly_detached = w3d.runtime_state.detached_nodes.insert(s3d_ref.name.clone());
                             if let Some(scene) = w3d.scene_mut() {
                                 if let Some(node) = scene.nodes.iter_mut().find(|n| n.name == s3d_ref.name) {
                                     node.parent_name = Symbol::empty();
                                 }
+                            }
+                            if is_rock_model {
+                                crate::utils::log_i(&format!(
+                                    "[DIRPLAYER-ROCK] removeFromWorld model={} member=({}, {}) {} newly_detached={}",
+                                    s3d_ref.name.as_str(), s3d_ref.cast_lib, s3d_ref.cast_member, node_state, newly_detached
+                                ));
                             }
                         }
                     }

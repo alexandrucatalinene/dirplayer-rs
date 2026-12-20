@@ -66,6 +66,17 @@ pub async fn player_call_datum_handler(
     handler_name: Symbol,
     args: &Vec<DatumRef>,
 ) -> Result<DatumRef, ScriptError> {
+    if handler_name.as_str().eq_ignore_ascii_case("SetLevelId") {
+        reserve_player_ref(|player| {
+            let level_id = args
+                .first()
+                .and_then(|arg| player.get_datum(arg).int_value().ok())
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "<missing-or-non-integer>".to_string());
+            crate::utils::log_i(&format!("[DIRPLAYER-ROCK] SetLevelId value={}", level_id));
+        });
+    }
+
     // Track handler depth
     reserve_player_mut(|player| {
         player.handler_stack_depth += 1;

@@ -618,13 +618,13 @@ impl HavokObjectDatumHandlers {
                         let rb = &havok.state.rigid_bodies[idx];
                         (rb.received_force, rb.inertia_half_extents, rb.position)
                     };
+                    if rb_name.as_str().eq_ignore_ascii_case("veh_chassis_1") {
+                        crate::utils::log_i(&format!(
+                            "[DIRPLAYER-RESET] interpolatingMoveTo body={} from={:?} target={:?} received_force={}",
+                            rb_name.as_str(), current_pos, pos, received_force
+                        ));
+                    }
                     if received_force {
-                        if rb_name.as_str().eq_ignore_ascii_case("veh_chassis_1") {
-                            crate::utils::log_i(&format!(
-                                "[DIRPLAYER-DIAG] interpolatingMoveTo body={} from={:?} target={:?}",
-                                rb_name.as_str(), current_pos, pos
-                            ));
-                        }
                         havok.state.rigid_bodies[idx].position = pos;
                     } else {
                         // Stacking spawn: real Havok interpolatingMoveTo moves the body
