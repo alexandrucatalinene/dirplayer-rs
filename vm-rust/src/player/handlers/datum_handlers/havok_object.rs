@@ -619,9 +619,27 @@ impl HavokObjectDatumHandlers {
                         (rb.received_force, rb.inertia_half_extents, rb.position)
                     };
                     if rb_name.as_str().eq_ignore_ascii_case("veh_chassis_1") {
+                        let mut mesh_details = Vec::new();
+                        for mesh in &havok.state.collision_meshes {
+                            if pos[0] >= mesh.aabb_min[0] - half[0] && pos[0] <= mesh.aabb_max[0] + half[0]
+                                && pos[1] >= mesh.aabb_min[1] - half[1] && pos[1] <= mesh.aabb_max[1] + half[1] {
+                                let owner = mesh.body_index
+                                    .and_then(|i| havok.state.rigid_bodies.get(i).map(|rb| rb.name.as_str()))
+                                    .unwrap_or("static");
+                                mesh_details.push((mesh.aabb_max[2], format!(
+                                    "{} owner={} z=[{},{}]", mesh.name.as_str(), owner, mesh.aabb_min[2], mesh.aabb_max[2]
+                                )));
+                            }
+                        }
+                        mesh_details.sort_by(|a, b| b.0.total_cmp(&a.0));
+                        let top_meshes = mesh_details.iter()
+                            .take(5)
+                            .map(|(_, details)| details.as_str())
+                            .collect::<Vec<_>>()
+                            .join(";");
                         crate::utils::log_i(&format!(
-                            "[DIRPLAYER-RESET] interpolatingMoveTo body={} from={:?} target={:?} received_force={}",
-                            rb_name.as_str(), current_pos, pos, received_force
+                            "[DIRPLAYER-RESET] interpolatingMoveTo body={} from={:?} target={:?} received_force={} overlapping_meshes={} top_meshes=[{}]",
+                            rb_name.as_str(), current_pos, pos, received_force, mesh_details.len(), top_meshes
                         ));
                     }
                     if received_force {
