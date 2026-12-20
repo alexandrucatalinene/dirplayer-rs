@@ -514,9 +514,18 @@ pub struct CollisionContact {
 // ============================================================
 
 /// Find ground Z under position by testing mesh triangles (ray down).
-pub fn find_ground_z(meshes: &[CollisionMesh], x: f64, y: f64, max_z: f64) -> Option<f64> {
+pub fn find_ground_z(
+    meshes: &[CollisionMesh],
+    bodies: &[crate::player::cast_member::HavokRigidBody],
+    x: f64,
+    y: f64,
+    max_z: f64,
+) -> Option<f64> {
     let mut best: Option<f64> = None;
     for mesh in meshes {
+        if mesh.body_index.is_some_and(|owner| !bodies.get(owner).is_some_and(|body| body.pinned)) {
+            continue;
+        }
         if x < mesh.aabb_min[0] || x > mesh.aabb_max[0] { continue; }
         if y < mesh.aabb_min[1] || y > mesh.aabb_max[1] { continue; }
         for tri in &mesh.triangles {
@@ -1976,7 +1985,13 @@ fn apply_ground_constraints(state: &mut HavokPhysicsState) {
             // clamp legitimately rescues (a body sunk through the surface it was
             // resting on) is below that by definition.
             let search_ceiling = pos[2] + half_z;
-            if let Some(ground_z) = find_ground_z(&state.collision_meshes, pos[0], pos[1], search_ceiling) {
+            if let Some(ground_z) = find_ground_z(
+                &state.collision_meshes,
+                &state.rigid_bodies,
+                pos[0],
+                pos[1],
+                search_ceiling,
+            ) {
                 let body_bottom = pos[2] - half_z;
                 // Safety net: only clamp if body penetrates MORE than 5 units below ground.
                 // Normal suspension is handled by the game's Lingo spring forces.
@@ -2331,4 +2346,39 @@ pub fn build_sync_transform(pos: V3, orientation: Quat, com_local: V3, scale: V3
         (m[2]*s2) as f32, (m[5]*s2) as f32, (m[8]*s2) as f32, 0.0,
         tx as f32, ty as f32, tz as f32, 1.0,
     ]
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod ground_query_tests {
+    use super::{find_ground_z, CollisionMesh};
+    use crate::player::cast_member::HavokRigidBody;
+    use crate::player::symbols::symbol::Symbol;
+    use crate::player::symbols::symbol_table::init_symbol_table;
+
+    #[test]
+    fn ground_query_uses_local_triangles_and_ignores_movable_meshes() {
+        init_symbol_table();
+        let triangle = |z| vec![[-1.0, -1.0, z], [1.0, -1.0, z], [0.0, 1.0, z]];
+        let meshes = vec![
+            CollisionMesh {
+                name: Symbol::from_str("track"),
+                vertices: triangle(-10.0),
+                triangles: vec![[0, 1, 2]],
+                aabb_min: [-1.0, -1.0, -10.0],
+                aabb_max: [1.0, 1.0, 0.0],
+                body_index: None,
+            },
+            CollisionMesh {
+                name: Symbol::from_str("vehicle"),
+                vertices: triangle(-6.0),
+                triangles: vec![[0, 1, 2]],
+                aabb_min: [-1.0, -1.0, -6.0],
+                aabb_max: [1.0, 1.0, -6.0],
+                body_index: Some(0),
+            },
+        ];
+        let bodies = vec![HavokRigidBody::new_movable(Symbol::from_str("vehicle"), 1.0, true)];
+
+        assert_eq!(find_ground_z(&meshes, &bodies, 0.0, 0.0, -5.0), Some(-10.0));
+    }
 }

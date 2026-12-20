@@ -98,12 +98,19 @@ fn reindex_after_body_removal(
         });
 }
 
+fn remove_unowned_collision_meshes_named(
+    state: &mut crate::player::cast_member::HavokPhysicsState,
+    name: Symbol,
+) {
+    state.collision_meshes.retain(|mesh| mesh.body_index.is_some() || mesh.name != name);
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod reindex_tests {
     //! Run with:
     //!   cargo test --lib --manifest-path vm-rust/Cargo.toml reindex
 
-    use super::reindex_after_body_removal;
+    use super::{reindex_after_body_removal, remove_unowned_collision_meshes_named};
     use crate::player::cast_member::{HavokCable, HavokPhysicsState, HavokRigidBody};
     use crate::player::symbols::symbol::Symbol;
     use crate::player::symbols::symbol_table::init_symbol_table;
@@ -196,6 +203,26 @@ mod reindex_tests {
         let cable_owners: Vec<usize> =
             state.cable_constraints.iter().map(|c| c.body_index).collect();
         assert_eq!(cable_owners, vec![1]);
+    }
+
+    #[test]
+    fn deleting_a_named_body_removes_its_unowned_collision_mesh_only() {
+        init_symbol_table();
+        let target = Symbol::from_str("x_all_roccia_01");
+        let mut state = state_with_bodies(1);
+        state.collision_meshes.push(super::super::havok_physics::CollisionMesh {
+            name: target,
+            vertices: Vec::new(),
+            triangles: Vec::new(),
+            aabb_min: [0.0; 3],
+            aabb_max: [0.0; 3],
+            body_index: None,
+        });
+
+        remove_unowned_collision_meshes_named(&mut state, target);
+
+        assert!(!state.collision_meshes.iter().any(|mesh| mesh.name == target && mesh.body_index.is_none()));
+        assert!(state.collision_meshes.iter().any(|mesh| mesh.name == Symbol::from_str("scenery")));
     }
 }
 
@@ -415,8 +442,8 @@ impl HavokPhysicsMemberHandlers {
             });
 
             let mut step_cbs: Vec<(Symbol, DatumRef, f64)> = Vec::new();
-            // Raw collision data: handler, instance, bodies, point, normal, speed, matching meshes
-            let mut raw_collisions: Vec<(Symbol, DatumRef, Symbol, Symbol, [f64;3], [f64;3], f64, String)> = Vec::new();
+            // Raw collision data: (handler, instance, body_a, body_b, point, normal, nrv)
+            let mut raw_collisions: Vec<(Symbol, DatumRef, Symbol, Symbol, [f64;3], [f64;3], f64)> = Vec::new();
 
             if let Some(havok) = havok {
                 // Step callbacks
@@ -467,26 +494,11 @@ impl HavokPhysicsMemberHandlers {
                                 } else {
                                     (contact.body_a.clone(), contact.body_b.clone())
                                 };
-                            let mesh_details = if name_other.as_str().starts_with("x_all_roccia_") {
-                                havok.state.collision_meshes.iter()
-                                    .filter(|mesh| mesh.name.as_str().eq_ignore_ascii_case(name_other.as_str()))
-                                    .take(4)
-                                    .map(|mesh| {
-                                        let owner = mesh.body_index
-                                            .and_then(|i| havok.state.rigid_bodies.get(i).map(|rb| rb.name.as_str()))
-                                            .unwrap_or("static");
-                                        format!("{} owner={} z={:?}", mesh.name.as_str(), owner, mesh.aabb_max[2])
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join(";")
-                            } else {
-                                String::new()
-                            };
                             raw_collisions.push((
                                 interest.handler_name.clone().unwrap(),
                                 interest.script_instance.clone().unwrap(),
                                 name_self, name_other,
-                                contact.point, contact.normal, contact.normal_rel_vel, mesh_details,
+                                contact.point, contact.normal, contact.normal_rel_vel,
                             ));
                         }
                     }
@@ -495,16 +507,7 @@ impl HavokPhysicsMemberHandlers {
 
             // Now allocate datums (requires mutable player, no longer borrowing havok)
             let mut collision_cbs = Vec::new();
-            for (handler, instance, ba, bb, pt, nm, nrv, mesh_details) in raw_collisions {
-                if handler.as_str().eq_ignore_ascii_case("OnPlayerVehicleCollision")
-                    && (ba.eq_ignore_ascii_case("veh_chassis_1")
-                        || bb.eq_ignore_ascii_case("veh_chassis_1"))
-                {
-                    crate::utils::log_i(&format!(
-                        "[DIRPLAYER-DIAG] collision member=({}, {}) handler={} bodies=({}, {}) point={:?} normal={:?} normal_rel_vel={} meshes=[{}]",
-                        member_ref.cast_lib, member_ref.cast_member, handler.as_str(), ba, bb, pt, nm, nrv, mesh_details
-                    ));
-                }
+            for (handler, instance, ba, bb, pt, nm, nrv) in raw_collisions {
                 // Match the Havok Xtra collision-callback signature
                 // `(bodyNameA, bodyNameB, contactPoint, contactNormal, nrv)`:
                 // cd[3]/cd[4] are VECTORS and cd[5] is the impact speed. (The old
@@ -2001,13 +2004,10 @@ impl HavokPhysicsMemberHandlers {
         // shifts every later body out from under them — `reindex_after_body_removal`
         // repairs that. Springs / dashpots / hinges reference bodies by NAME and
         // need no fixup.
-        let rock_body_name = match &arg {
-            Datum::String(name) if name.starts_with("x_all_roccia_") => Some(name.as_str()),
+        let deleted_body_name = match &arg {
+            Datum::String(name) => Some(Symbol::from_str(name.as_str())),
             _ => None,
         };
-        let rock_body_count_before = rock_body_name.map(|name| {
-            havok.state.rigid_bodies.iter().filter(|rb| rb.name.as_str() == name).count()
-        });
         let removed: Vec<usize> = match &arg {
             Datum::String(name) => {
                 let target = Symbol::from_str(name.as_str());
@@ -2034,22 +2034,8 @@ impl HavokPhysicsMemberHandlers {
             _ => Vec::new(),
         };
         reindex_after_body_removal(&mut havok.state, &removed);
-        if let (Some(name), Some(count_before)) = (rock_body_name, rock_body_count_before) {
-            let count_after = havok.state.rigid_bodies.iter().filter(|rb| rb.name.as_str() == name).count();
-            let meshes = havok.state.collision_meshes.iter()
-                .filter(|mesh| mesh.name.as_str().eq_ignore_ascii_case(name))
-                .map(|mesh| {
-                    let owner = mesh.body_index
-                        .and_then(|i| havok.state.rigid_bodies.get(i).map(|rb| rb.name.as_str()))
-                        .unwrap_or("static");
-                    format!("{} owner={} z={:?}", mesh.name.as_str(), owner, mesh.aabb_max[2])
-                })
-                .collect::<Vec<_>>()
-                .join(";");
-            crate::utils::log_i(&format!(
-                "[DIRPLAYER-ROCK] deleteRigidBody body={} member=({}, {}) count_before={} count_after={} meshes=[{}]",
-                name, member_ref.cast_lib, member_ref.cast_member, count_before, count_after, meshes
-            ));
+        if let Some(name) = deleted_body_name {
+            remove_unowned_collision_meshes_named(&mut havok.state, name);
         }
         Ok(DatumRef::Void)
     }
