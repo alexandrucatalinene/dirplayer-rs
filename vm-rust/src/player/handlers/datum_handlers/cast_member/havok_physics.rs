@@ -468,6 +468,8 @@ pub struct CollisionMesh {
     /// Index of the rigid body that owns this mesh (for friction/restitution).
     /// None = anonymous static scenery (uses default ground material).
     pub body_index: Option<usize>,
+    /// Separate lifetime ownership preserves static contact semantics for HKE meshes.
+    pub lifetime_body_index: Option<usize>,
 }
 
 impl CollisionMesh {
@@ -2367,6 +2369,7 @@ mod ground_query_tests {
                 aabb_min: [-1.0, -1.0, -10.0],
                 aabb_max: [1.0, 1.0, 0.0],
                 body_index: None,
+                lifetime_body_index: None,
             },
             CollisionMesh {
                 name: Symbol::from_str("vehicle"),
@@ -2375,6 +2378,7 @@ mod ground_query_tests {
                 aabb_min: [-1.0, -1.0, -6.0],
                 aabb_max: [1.0, 1.0, -6.0],
                 body_index: Some(0),
+                lifetime_body_index: None,
             },
         ];
         let bodies = vec![HavokRigidBody::new_movable(Symbol::from_str("vehicle"), 1.0, true)];
