@@ -43,6 +43,7 @@ fn build_plane_quad(
         aabb_min: [0.0; 3],
         aabb_max: [0.0; 3],
         body_index: None, // static scenery
+        lifetime_body_index: None,
     };
     cmesh.compute_aabb();
     Some(cmesh)
@@ -51,13 +52,11 @@ fn build_plane_quad(
 /// Repair the POSITIONAL references into `rigid_bodies` after some bodies were
 /// removed from that vector.
 ///
-/// `CollisionMesh::body_index` and `HavokCable::body_index` are plain indices,
+/// Mesh ownership and `HavokCable::body_index` are plain indices,
 /// so `Vec::remove` / `retain` silently shifts every later body out from under
 /// them: a mesh owned by the last body ends up pointing at `rigid_bodies.len()`,
 /// and the narrow phase panics on `bodies[owner]`. Anything belonging to a
-/// deleted body is dropped outright — a movable body's collision mesh only
-/// exists to represent that body (an unowned mesh is static scenery), and a
-/// cable anchored to nothing has no constraint left to solve.
+/// deleted body is dropped outright; truly independent static scenery survives.
 ///
 /// `removed` are the ORIGINAL indices, i.e. as they were before any of the
 /// removals happened; ascending order is not required.
@@ -76,17 +75,24 @@ fn reindex_after_body_removal(
         Some(old - removed.iter().filter(|&&r| r < old).count())
     };
 
-    state.collision_meshes.retain_mut(|mesh| match mesh.body_index {
-        Some(owner) => match remap(owner) {
-            Some(new_owner) => {
-                mesh.body_index = Some(new_owner);
-                true
-            }
-            None => false,
-        },
-        // Unowned: static scenery, unaffected by body removal.
-        None => true,
+    let mut removed_contact_mesh = false;
+    state.collision_meshes.retain_mut(|mesh| {
+        if mesh.body_index.is_some_and(|owner| remap(owner).is_none())
+            || mesh.lifetime_body_index.is_some_and(|owner| remap(owner).is_none())
+        {
+            removed_contact_mesh |= mesh.body_index.is_some();
+            return false;
+        }
+        mesh.body_index = mesh.body_index.and_then(remap);
+        mesh.lifetime_body_index = mesh.lifetime_body_index.and_then(remap);
+        true
     });
+    if removed_contact_mesh {
+        for body in &mut state.rigid_bodies {
+            body.resting_normal = None;
+        }
+    }
+    state.collision_list_cache.clear();
     state
         .cable_constraints
         .retain_mut(|cable| match remap(cable.body_index) {
@@ -96,6 +102,26 @@ fn reindex_after_body_removal(
             }
             None => false,
         });
+}
+
+fn reindex_after_body_replacement(
+    state: &mut crate::player::cast_member::HavokPhysicsState,
+    old: usize,
+    new: usize,
+) {
+    let remap = |index: usize| {
+        if index == old { new } else if index > old { index - 1 } else { index }
+    };
+    for mesh in &mut state.collision_meshes {
+        if mesh.lifetime_body_index == Some(old) && mesh.body_index.is_none() {
+            mesh.body_index = Some(old);
+        }
+        mesh.body_index = mesh.body_index.map(remap);
+        mesh.lifetime_body_index = mesh.lifetime_body_index.map(remap);
+    }
+    for cable in &mut state.cable_constraints {
+        cable.body_index = remap(cable.body_index);
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -156,6 +182,9 @@ mod reindex_tests {
                     havok.state.collision_meshes.push(super::build_plane_quad(
                         "obstacle", [0.0, 0.0, 5.0], [0.0, 0.0, 1.0],
                     ).unwrap());
+                    assert_eq!(super::super::havok_physics::find_ground_z(
+                        &havok.state.collision_meshes, 1.0, 1.0, 1.0,
+                    ), Some(0.0));
                     let arg = player.alloc_datum(arg);
                     super::HavokPhysicsMemberHandlers::delete_rigid_body(player, &member_ref, &vec![arg]).unwrap();
                     let member = player.movie.cast_manager.find_member_by_ref(&member_ref).unwrap();
@@ -163,6 +192,9 @@ mod reindex_tests {
                     assert!(havok.state.rigid_bodies.is_empty());
                     assert_eq!(havok.state.collision_meshes.len(), 1);
                     assert_eq!(havok.state.collision_meshes[0].aabb_max[2], 5.0);
+                    assert_eq!(super::super::havok_physics::find_ground_z(
+                        &havok.state.collision_meshes, 1.0, 1.0, 1.0,
+                    ), None);
                 }
             });
         });
@@ -183,6 +215,7 @@ mod reindex_tests {
                 aabb_min: [0.0; 3],
                 aabb_max: [0.0; 3],
                 body_index: Some(i),
+                lifetime_body_index: None,
             });
         }
         // One unowned mesh: static scenery, must always survive untouched.
@@ -193,6 +226,7 @@ mod reindex_tests {
             aabb_min: [0.0; 3],
             aabb_max: [0.0; 3],
             body_index: None,
+            lifetime_body_index: None,
         });
         state
     }
@@ -216,6 +250,45 @@ mod reindex_tests {
         for owner in owners(&state).into_iter().flatten() {
             assert!(owner < state.rigid_bodies.len());
         }
+    }
+
+    #[test]
+    fn fixed_mesh_lifetime_follows_body_reindex_and_replacement() {
+        init_symbol_table();
+        let mut state = state_with_bodies(3);
+        state.collision_meshes[1].body_index = None;
+        state.collision_meshes[1].lifetime_body_index = Some(1);
+        state.collision_meshes[2].body_index = None;
+        state.collision_meshes[2].lifetime_body_index = Some(2);
+        state.rigid_bodies.remove(0);
+        reindex_after_body_removal(&mut state, &[0]);
+        assert_eq!(state.collision_meshes[0].lifetime_body_index, Some(0));
+        assert_eq!(state.collision_meshes[1].lifetime_body_index, Some(1));
+        assert_eq!(state.collision_meshes[0].body_index, None);
+
+        state.cable_constraints.push(HavokCable {
+            body_index: 0, anchor: [0.0; 3], attach_local: [0.0; 3], length: 1.0,
+        });
+        state.cable_constraints.push(HavokCable {
+            body_index: 1, anchor: [0.0; 3], attach_local: [0.0; 3], length: 1.0,
+        });
+
+        state.rigid_bodies.remove(0);
+        state.rigid_bodies.push(HavokRigidBody::new_fixed(Symbol::from_str("body1"), true));
+        super::reindex_after_body_replacement(&mut state, 0, 1);
+        assert_eq!(state.collision_meshes[0].lifetime_body_index, Some(1));
+        assert_eq!(state.collision_meshes[1].lifetime_body_index, Some(0));
+        assert_eq!(state.collision_meshes[0].body_index, Some(1));
+        assert_eq!(state.collision_meshes[1].body_index, None);
+        assert_eq!(state.collision_meshes[2].lifetime_body_index, None);
+        assert_eq!(state.cable_constraints[0].body_index, 1);
+        assert_eq!(state.cable_constraints[1].body_index, 0);
+
+        state.rigid_bodies.remove(1);
+        reindex_after_body_removal(&mut state, &[1]);
+        assert_eq!(state.collision_meshes.len(), 2);
+        assert_eq!(state.collision_meshes[0].lifetime_body_index, Some(0));
+        assert_eq!(state.collision_meshes[1].lifetime_body_index, None);
     }
 
     #[test]
@@ -974,6 +1047,7 @@ impl HavokPhysicsMemberHandlers {
                     aabb_min: [0.0; 3],
                     aabb_max: [0.0; 3],
                     body_index: mesh_body_index,
+                    lifetime_body_index: Some(rb_index),
                 };
                 cmesh.compute_aabb();
 
@@ -1135,6 +1209,7 @@ impl HavokPhysicsMemberHandlers {
                 }
 
                 let body_pos = rb.position;
+                let rb_index = havok.state.rigid_bodies.len();
                 havok.state.rigid_bodies.push(rb);
 
                 // Build static quad colliders from plane primitives (floor/walls).
@@ -1159,7 +1234,8 @@ impl HavokPhysicsMemberHandlers {
                                 [normal[0] as f64, normal[1] as f64, normal[2] as f64]
                             };
 
-                            if let Some(cmesh) = build_plane_quad(&body_def.name.as_str(), body_pos, n_world) {
+                            if let Some(mut cmesh) = build_plane_quad(&body_def.name.as_str(), body_pos, n_world) {
+                                cmesh.lifetime_body_index = Some(rb_index);
                                 havok.state.collision_meshes.push(cmesh);
                             }
                         }
@@ -1648,20 +1724,9 @@ impl HavokPhysicsMemberHandlers {
             _ => return Err(ScriptError::new("Not a Havok member".to_string())),
         };
 
-        // Remove any auto-created body with the same name (from Initialize HKE loading)
-        // and update collision mesh body_index references
-        if let Some(old_idx) = havok.state.rigid_bodies.iter().position(|r| r.name == model_name) {
+        let old_index = havok.state.rigid_bodies.iter().position(|r| r.name == model_name);
+        if let Some(old_idx) = old_index {
             havok.state.rigid_bodies.remove(old_idx);
-            // Shift collision mesh body_index references
-            for cmesh in &mut havok.state.collision_meshes {
-                if let Some(bi) = cmesh.body_index {
-                    if bi == old_idx {
-                        cmesh.body_index = None; // will be re-set below
-                    } else if bi > old_idx {
-                        cmesh.body_index = Some(bi - 1);
-                    }
-                }
-            }
         }
 
         let mut rb = HavokRigidBody::new_movable(model_name, mass, is_convex);
@@ -1695,6 +1760,9 @@ impl HavokPhysicsMemberHandlers {
 
         havok.state.rigid_bodies.push(rb);
         let new_rb_index = havok.state.rigid_bodies.len() - 1;
+        if let Some(old_idx) = old_index {
+            reindex_after_body_replacement(&mut havok.state, old_idx, new_rb_index);
+        }
 
         // Collision shape from the MODEL'S OWN GEOMETRY. Per the Xtra contract,
         // `makeMovableRigidBody(model, mass)` / `(model, mass, isConvex)` builds a
@@ -1728,12 +1796,6 @@ impl HavokPhysicsMemberHandlers {
         }
 
         havok.state.rigid_bodies[new_rb_index].snapshot_initial();
-        // Re-link collision mesh for this body
-        for cmesh in &mut havok.state.collision_meshes {
-            if cmesh.name == model_name && cmesh.body_index.is_none() {
-                cmesh.body_index = Some(new_rb_index);
-            }
-        }
 
         Ok(player.alloc_datum(Datum::HavokObjectRef(HavokObjectRef {
             cast_lib: member_ref.cast_lib,
@@ -1838,6 +1900,7 @@ impl HavokPhysicsMemberHandlers {
                     aabb_min: [0.0; 3],
                     aabb_max: [0.0; 3],
                     body_index: None, // set after rigid body is pushed
+                    lifetime_body_index: None,
                 };
                 cmesh.compute_aabb();
                 debug!(
@@ -1860,36 +1923,23 @@ impl HavokPhysicsMemberHandlers {
             _ => return Err(ScriptError::new("Not a Havok member".to_string())),
         };
 
-        // Remove any auto-created body with the same name (from Initialize HKE loading)
-        if let Some(old_idx) = havok.state.rigid_bodies.iter().position(|r| r.name == model_name) {
+        let old_index = havok.state.rigid_bodies.iter().position(|r| r.name == model_name);
+        if let Some(old_idx) = old_index {
             havok.state.rigid_bodies.remove(old_idx);
-            for cmesh in &mut havok.state.collision_meshes {
-                if let Some(bi) = cmesh.body_index {
-                    if bi == old_idx {
-                        cmesh.body_index = None;
-                    } else if bi > old_idx {
-                        cmesh.body_index = Some(bi - 1);
-                    }
-                }
-            }
         }
 
         let rb = HavokRigidBody::new_fixed(model_name, is_convex);
         havok.state.rigid_bodies.push(rb);
         let rb_index = havok.state.rigid_bodies.len() - 1;
+        if let Some(old_idx) = old_index {
+            reindex_after_body_replacement(&mut havok.state, old_idx, rb_index);
+        }
         havok.state.rigid_bodies[rb_index].snapshot_initial();
 
         if let Some(mut cmesh) = collision_mesh {
             cmesh.body_index = Some(rb_index);
             havok.state.collision_meshes.push(cmesh);
         }
-        // Also re-link any existing HKE collision mesh for this body
-        for cmesh in &mut havok.state.collision_meshes {
-            if cmesh.name == model_name && cmesh.body_index.is_none() {
-                cmesh.body_index = Some(rb_index);
-            }
-        }
-
         Ok(player.alloc_datum(Datum::HavokObjectRef(HavokObjectRef {
             cast_lib: member_ref.cast_lib,
             cast_member: member_ref.cast_member,

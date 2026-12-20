@@ -468,6 +468,8 @@ pub struct CollisionMesh {
     /// Index of the rigid body that owns this mesh (for friction/restitution).
     /// None = anonymous static scenery (uses default ground material).
     pub body_index: Option<usize>,
+    /// Separate lifetime ownership preserves static contact semantics for HKE meshes.
+    pub lifetime_body_index: Option<usize>,
 }
 
 impl CollisionMesh {
