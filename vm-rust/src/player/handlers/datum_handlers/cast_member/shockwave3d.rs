@@ -1985,6 +1985,8 @@ impl Shockwave3dMemberHandlers {
                                         let obj_sym = Symbol::from_str(&obj_name);
                                         match obj_type {
                                             BuiltInSymbol::Model | BuiltInSymbol::Group | BuiltInSymbol::Camera => {
+                                                let is_rock_model = obj_name.starts_with("all_roccia_");
+                                                let present_before = scene.nodes.iter().any(|node| node.name == obj_sym);
                                                 // Director deleteModel removes the model AND its child
                                                 // subtree. Without that, children added via addChild are
                                                 // orphaned (parent gone) and keep rendering at a fixed
@@ -2011,6 +2013,13 @@ impl Shockwave3dMemberHandlers {
                                                     }
                                                 }
                                                 scene.nodes.retain(|n| !doomed.contains(&n.name.to_ascii_lowercase()));
+                                                if is_rock_model {
+                                                    let present_after = scene.nodes.iter().any(|node| node.name == obj_sym);
+                                                    crate::utils::log_i(&format!(
+                                                        "[DIRPLAYER-ROCK] deleteModel model={} member=({}, {}) present_before={} present_after={}",
+                                                        obj_name, member_ref.cast_lib, member_ref.cast_member, present_before, present_after
+                                                    ));
+                                                }
                                             }
                                             BuiltInSymbol::Light => {
                                                 // Lights live in two places: the scene
