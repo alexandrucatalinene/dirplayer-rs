@@ -98,19 +98,12 @@ fn reindex_after_body_removal(
         });
 }
 
-fn remove_unowned_collision_meshes_named(
-    state: &mut crate::player::cast_member::HavokPhysicsState,
-    name: Symbol,
-) {
-    state.collision_meshes.retain(|mesh| mesh.body_index.is_some() || mesh.name != name);
-}
-
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod reindex_tests {
     //! Run with:
     //!   cargo test --lib --manifest-path vm-rust/Cargo.toml reindex
 
-    use super::{reindex_after_body_removal, remove_unowned_collision_meshes_named};
+    use super::reindex_after_body_removal;
     use crate::player::cast_member::{HavokCable, HavokPhysicsState, HavokRigidBody};
     use crate::player::symbols::symbol::Symbol;
     use crate::player::symbols::symbol_table::init_symbol_table;
@@ -205,25 +198,6 @@ mod reindex_tests {
         assert_eq!(cable_owners, vec![1]);
     }
 
-    #[test]
-    fn deleting_a_named_body_removes_its_unowned_collision_mesh_only() {
-        init_symbol_table();
-        let target = Symbol::from_str("x_all_roccia_01");
-        let mut state = state_with_bodies(1);
-        state.collision_meshes.push(super::super::havok_physics::CollisionMesh {
-            name: target,
-            vertices: Vec::new(),
-            triangles: Vec::new(),
-            aabb_min: [0.0; 3],
-            aabb_max: [0.0; 3],
-            body_index: None,
-        });
-
-        remove_unowned_collision_meshes_named(&mut state, target);
-
-        assert!(!state.collision_meshes.iter().any(|mesh| mesh.name == target && mesh.body_index.is_none()));
-        assert!(state.collision_meshes.iter().any(|mesh| mesh.name == Symbol::from_str("scenery")));
-    }
 }
 
 pub struct HavokPhysicsMemberHandlers {}
@@ -2004,10 +1978,6 @@ impl HavokPhysicsMemberHandlers {
         // shifts every later body out from under them — `reindex_after_body_removal`
         // repairs that. Springs / dashpots / hinges reference bodies by NAME and
         // need no fixup.
-        let deleted_body_name = match &arg {
-            Datum::String(name) => Some(Symbol::from_str(name.as_str())),
-            _ => None,
-        };
         let removed: Vec<usize> = match &arg {
             Datum::String(name) => {
                 let target = Symbol::from_str(name.as_str());
@@ -2034,9 +2004,6 @@ impl HavokPhysicsMemberHandlers {
             _ => Vec::new(),
         };
         reindex_after_body_removal(&mut havok.state, &removed);
-        if let Some(name) = deleted_body_name {
-            remove_unowned_collision_meshes_named(&mut havok.state, name);
-        }
         Ok(DatumRef::Void)
     }
 
