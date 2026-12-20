@@ -183,7 +183,7 @@ mod reindex_tests {
                         "obstacle", [0.0, 0.0, 5.0], [0.0, 0.0, 1.0],
                     ).unwrap());
                     assert_eq!(super::super::havok_physics::find_ground_z(
-                        &havok.state.collision_meshes, 1.0, 1.0, 1.0,
+                        &havok.state.collision_meshes, &havok.state.rigid_bodies, 1.0, 1.0, 1.0,
                     ), Some(0.0));
                     let arg = player.alloc_datum(arg);
                     super::HavokPhysicsMemberHandlers::delete_rigid_body(player, &member_ref, &vec![arg]).unwrap();
@@ -193,7 +193,7 @@ mod reindex_tests {
                     assert_eq!(havok.state.collision_meshes.len(), 1);
                     assert_eq!(havok.state.collision_meshes[0].aabb_max[2], 5.0);
                     assert_eq!(super::super::havok_physics::find_ground_z(
-                        &havok.state.collision_meshes, 1.0, 1.0, 1.0,
+                        &havok.state.collision_meshes, &havok.state.rigid_bodies, 1.0, 1.0, 1.0,
                     ), None);
                 }
             });
