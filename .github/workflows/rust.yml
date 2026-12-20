@@ -19,8 +19,10 @@ jobs:
         # nested submodules an xtra might carry.
         submodules: recursive
     - name: Install `wasm-pack`
-      working-directory: ./vm-rust
-      run: cargo install wasm-pack
+      uses: taiki-e/install-action@v2.91.5
+      with:
+        tool: wasm-pack
+        fallback: none
     - name: Install wasm32 target (for xtras)
       run: rustup target add wasm32-unknown-unknown
     - name: Fetch
