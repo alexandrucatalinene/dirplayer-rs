@@ -108,6 +108,66 @@ mod reindex_tests {
     use crate::player::symbols::symbol::Symbol;
     use crate::player::symbols::symbol_table::init_symbol_table;
 
+    #[test]
+    fn deleting_hke_fixed_body_removes_its_collider_but_not_independent_scenery() {
+        use crate::director::lingo::datum::Datum;
+        use crate::player::cast_lib::{CastLib, CastLibState, CastMemberRef};
+        use crate::player::cast_member::{CastMember, CastMemberType, HavokPhysicsMember};
+        use crate::player::testing::{run_test, TestPlayer};
+        use crate::player::reserve_player_mut;
+        use std::cell::RefCell;
+
+        init_symbol_table();
+        run_test(async {
+            let _player = TestPlayer::new();
+            reserve_player_mut(|player| {
+                if player.movie.cast_manager.casts.is_empty() {
+                    player.movie.cast_manager.casts.push(CastLib {
+                        name: String::new(), file_name: String::new(), number: 1,
+                        is_external: false, state: CastLibState::Loaded, lctx: None,
+                        members: Default::default(), scripts: Default::default(),
+                        name_symbols: Vec::new(), preload_mode: 0, capital_x: false,
+                        dir_version: 0, palette_id_offset: 0,
+                        name_index: RefCell::new(None), font_table: Default::default(),
+                    });
+                }
+                let mut hke = vec![0; 6];
+                hke.extend_from_slice(&[0xA9, 0xEE, 0x9F, 0x01, 0x45, 0x30]);
+                hke.extend_from_slice(&0u16.to_le_bytes());
+                hke.extend_from_slice(b"obstacle\0");
+                hke.extend_from_slice(&3u32.to_le_bytes());
+                for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+                    for x in v { hke.extend_from_slice(&x.to_le_bytes()); }
+                }
+                hke.extend_from_slice(&1u32.to_le_bytes());
+                for i in [0u32, 1, 2] { hke.extend_from_slice(&i.to_le_bytes()); }
+                let member_ref = CastMemberRef { cast_lib: 1, cast_member: 5 };
+                player.movie.cast_manager.casts[0].insert_member(5, CastMember::new(
+                    5, CastMemberType::HavokPhysics(HavokPhysicsMember::new(hke)),
+                ));
+                let w3d = player.alloc_datum(Datum::CastMember(CastMemberRef { cast_lib: 1, cast_member: 42 }));
+                for arg in [Datum::String("obstacle".to_string()), Datum::Int(1)] {
+                    super::HavokPhysicsMemberHandlers::initialize(player, &member_ref, &vec![w3d.clone()]).unwrap();
+                    let member = player.movie.cast_manager.find_mut_member_by_ref(&member_ref).unwrap();
+                    let CastMemberType::HavokPhysics(havok) = &mut member.member_type else { panic!() };
+                    assert_eq!(havok.state.rigid_bodies.len(), 1);
+                    assert_eq!(havok.state.collision_meshes.len(), 1);
+                    assert_eq!(havok.state.collision_meshes[0].body_index, None);
+                    havok.state.collision_meshes.push(super::build_plane_quad(
+                        "obstacle", [0.0, 0.0, 5.0], [0.0, 0.0, 1.0],
+                    ).unwrap());
+                    let arg = player.alloc_datum(arg);
+                    super::HavokPhysicsMemberHandlers::delete_rigid_body(player, &member_ref, &vec![arg]).unwrap();
+                    let member = player.movie.cast_manager.find_member_by_ref(&member_ref).unwrap();
+                    let CastMemberType::HavokPhysics(havok) = &member.member_type else { panic!() };
+                    assert!(havok.state.rigid_bodies.is_empty());
+                    assert_eq!(havok.state.collision_meshes.len(), 1);
+                    assert_eq!(havok.state.collision_meshes[0].aabb_max[2], 5.0);
+                }
+            });
+        });
+    }
+
     fn state_with_bodies(n: usize) -> HavokPhysicsState {
         let mut state = HavokPhysicsState::default();
         for i in 0..n {
