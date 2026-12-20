@@ -7468,6 +7468,37 @@ mod skeleton_tests {
     use super::*;
 
     #[test]
+    fn zero_length_motion_holds_its_authored_time() {
+        use crate::director::chunks::w3d::types::{W3dKeyframe, W3dMotion, W3dMotionTrack};
+        use crate::player::cast_member::{BonesPlayerState, Shockwave3dRuntimeState};
+
+        crate::player::symbols::symbol_table::init_symbol_table();
+        let motion = W3dMotion {
+            tracks: vec![W3dMotionTrack {
+                keyframes: vec![W3dKeyframe { time: 10.0, ..Default::default() }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let bp = BonesPlayerState {
+            animation_time: 0.0,
+            animation_start_time: 6.6,
+            animation_end_time: 6.6,
+            animation_loop: true,
+            ..Default::default()
+        };
+        let rs = Shockwave3dRuntimeState {
+            animation_time: 0.0,
+            animation_start_time: 6.6,
+            animation_end_time: 6.6,
+            animation_loop: true,
+            ..Default::default()
+        };
+        assert_eq!(compute_motion_t_bp(Some(&motion), &bp), 6.6);
+        assert_eq!(compute_motion_t(Some(&motion), &rs), 6.6);
+    }
+
+    #[test]
     fn rigid_models_do_not_inherit_another_models_skeleton() {
         crate::player::symbols::symbol_table::init_symbol_table();
         let rig = Symbol::from_str("character");
