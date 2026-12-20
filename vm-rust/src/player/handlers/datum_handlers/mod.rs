@@ -70,8 +70,9 @@ pub async fn player_call_datum_handler(
         reserve_player_ref(|player| {
             let level_id = args
                 .first()
-                .map(|arg| format!("{:?}", player.get_datum(arg)))
-                .unwrap_or_else(|| "<missing>".to_string());
+                .and_then(|arg| player.get_datum(arg).int_value().ok())
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "<missing-or-non-integer>".to_string());
             crate::utils::log_i(&format!("[DIRPLAYER-ROCK] SetLevelId value={}", level_id));
         });
     }
