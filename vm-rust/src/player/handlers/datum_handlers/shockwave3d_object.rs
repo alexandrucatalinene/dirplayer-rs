@@ -3199,7 +3199,7 @@ impl Shockwave3dObjectDatumHandlers {
                                 Datum::Symbol(s) if *s == "synchronized" => -1.0f64,
                                 _ => d.to_float().unwrap_or(0.0),
                             }
-                        }).unwrap_or(0.0);
+                        }).unwrap_or(start_time_ms);
                         let queued = crate::player::cast_member::QueuedMotion {
                             name: motion_name,
                             looped: is_loop,
@@ -7357,7 +7357,7 @@ fn compute_motion_t(
     let eff_end = if end_time >= 0.0 { end_time.min(duration) } else { duration };
     let eff_start = start_time.min(eff_end);
     let range = eff_end - eff_start;
-    if range <= 0.0 { return 0.0; }
+    if range <= 0.0 { return eff_start; }
     let time = rs.animation_time;
     if rs.animation_loop {
         eff_start + ((time - eff_start) % range + range) % range
@@ -7379,7 +7379,7 @@ fn compute_motion_t_bp(
     let eff_end = if end_time >= 0.0 { end_time.min(duration) } else { duration };
     let eff_start = start_time.min(eff_end);
     let range = eff_end - eff_start;
-    if range <= 0.0 { return 0.0; }
+    if range <= 0.0 { return eff_start; }
     let time = bp.animation_time;
     if bp.animation_loop {
         eff_start + ((time - eff_start) % range + range) % range
@@ -7466,6 +7466,37 @@ fn get_member_default_rect_size(
 #[cfg(test)]
 mod skeleton_tests {
     use super::*;
+
+    #[test]
+    fn zero_length_motion_holds_its_authored_time() {
+        use crate::director::chunks::w3d::types::{W3dKeyframe, W3dMotion, W3dMotionTrack};
+        use crate::player::cast_member::{BonesPlayerState, Shockwave3dRuntimeState};
+
+        crate::player::symbols::symbol_table::init_symbol_table();
+        let motion = W3dMotion {
+            tracks: vec![W3dMotionTrack {
+                keyframes: vec![W3dKeyframe { time: 10.0, ..Default::default() }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let bp = BonesPlayerState {
+            animation_time: 0.0,
+            animation_start_time: 6.6,
+            animation_end_time: 6.6,
+            animation_loop: true,
+            ..Default::default()
+        };
+        let rs = Shockwave3dRuntimeState {
+            animation_time: 0.0,
+            animation_start_time: 6.6,
+            animation_end_time: 6.6,
+            animation_loop: true,
+            ..Default::default()
+        };
+        assert_eq!(compute_motion_t_bp(Some(&motion), &bp), 6.6);
+        assert_eq!(compute_motion_t(Some(&motion), &rs), 6.6);
+    }
 
     #[test]
     fn rigid_models_do_not_inherit_another_models_skeleton() {
@@ -7607,10 +7638,9 @@ fn keyframe_motion_matrix(
     let eff_end = if bp.animation_end_time >= 0.0 { bp.animation_end_time.min(duration) } else { duration };
     let eff_start = bp.animation_start_time.min(eff_end);
     let range = eff_end - eff_start;
-    if range <= 0.0 {
-        return None;
-    }
-    let t = if bp.animation_loop {
+    let t = if range <= 0.0 {
+        eff_start
+    } else if bp.animation_loop {
         eff_start + ((bp.animation_time - eff_start) % range + range) % range
     } else {
         bp.animation_time.clamp(eff_start, eff_end)

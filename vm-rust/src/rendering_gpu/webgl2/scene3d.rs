@@ -2119,8 +2119,9 @@ void main() {
                         let eff_end = if bp.animation_end_time >= 0.0 { bp.animation_end_time.min(duration) } else { duration };
                         let eff_start = bp.animation_start_time.min(eff_end);
                         let range = eff_end - eff_start;
-                        if range <= 0.0 { continue; }
-                        let t = if bp.animation_loop {
+                        let t = if range <= 0.0 {
+                            eff_start
+                        } else if bp.animation_loop {
                             eff_start + ((bp.animation_time - eff_start) % range + range) % range
                         } else {
                             bp.animation_time.clamp(eff_start, eff_end)
@@ -2196,8 +2197,10 @@ void main() {
                     let eff_start = start_time.min(eff_end);
                     let range = eff_end - eff_start;
 
-                    if range > 0.0 {
-                        let t = if is_loop {
+                    {
+                        let t = if range <= 0.0 {
+                            eff_start
+                        } else if is_loop {
                             // Loop within [start_time, end_time]
                             eff_start + ((self.animation_time - eff_start) % range + range) % range
                         } else {
@@ -4933,7 +4936,7 @@ void main() {
             } else {
                 time.clamp(eff_start, eff_end)
             }
-        } else { 0.0 };
+        } else { eff_start };
         let world_matrices = crate::director::chunks::w3d::skeleton::build_bone_matrices_ex(
             skeleton, motion, t, root_lock,
             if bone_overrides.is_empty() { None } else { Some(&bone_overrides) },
