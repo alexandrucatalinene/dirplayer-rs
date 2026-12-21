@@ -3,7 +3,7 @@
 ///
 /// Key design:
 /// - Context 0 (Context8): static context for uncompressed bytes, range 256, SwapBits8 applied
-/// - Contexts 1..STATIC_FULL (0x400): dynamic contexts with adaptive histograms
+/// - Contexts 1..=STATIC_FULL (0x400): dynamic contexts with adaptive histograms
 /// - Contexts > STATIC_FULL: static contexts with uniform distribution
 /// - Contexts >= MAX_RANGE: written uncompressed
 
@@ -135,7 +135,7 @@ impl IFXBitStreamCompressed {
             }
             // Escape: read uncompressed
             let val = self.read_u32();
-            if context < STATIC_FULL {
+            if Self::is_dynamic_context(context) {
                 self.add_symbol(context, val + 1);
             }
             return val;
@@ -150,7 +150,7 @@ impl IFXBitStreamCompressed {
                 return (symbol - 1) as u16;
             }
             let val = self.read_u16();
-            if context < STATIC_FULL {
+            if Self::is_dynamic_context(context) {
                 self.add_symbol(context, val as u32 + 1);
             }
             return val;
@@ -165,7 +165,7 @@ impl IFXBitStreamCompressed {
                 return (symbol - 1) as u8;
             }
             let val = self.read_u8();
-            if context < STATIC_FULL {
+            if Self::is_dynamic_context(context) {
                 self.add_symbol(context, val as u32 + 1);
             }
             return val;
@@ -236,7 +236,7 @@ impl IFXBitStreamCompressed {
         );
 
         // Update context
-        if context < STATIC_FULL && context != CONTEXT8 {
+        if Self::is_dynamic_context(context) {
             self.add_symbol(context, u_value);
         }
 
@@ -574,6 +574,8 @@ mod tests {
         assert_eq!(IFXBitStreamCompressed::new(&data).read_compressed_u8(STATIC_FULL + 3), 2);
         assert_eq!(IFXBitStreamCompressed::new(&data).read_compressed_u16(STATIC_FULL + 3), 2);
         assert_eq!(IFXBitStreamCompressed::new(&data).read_compressed_u32(STATIC_FULL + 3), 2);
+        assert_eq!(IFXBitStreamCompressed::new(&data).read_compressed_u32(STATIC_FULL + 1), 0);
+        assert_eq!(IFXBitStreamCompressed::new(&data).read_compressed_u32(MAX_RANGE - 1), 16381);
         let data = [0; 8];
         assert_eq!(IFXBitStreamCompressed::new(&data).read_compressed_u8(STATIC_FULL + 3), 0);
         assert_eq!(IFXBitStreamCompressed::new(&data).read_compressed_u16(STATIC_FULL + 3), 0);
@@ -624,6 +626,20 @@ mod tests {
             assert_eq!(stream.get_symbol_frequency(context, 136), 6);
             assert_eq!(stream.get_symbol_frequency(context, 0), 6);
         }
+    }
+
+    #[test]
+    fn dynamic_boundary_inserts_escapes_for_all_widths() {
+        let data = [0; 16];
+        let mut u8_stream = IFXBitStreamCompressed::new(&data);
+        assert_eq!(u8_stream.read_compressed_u8(STATIC_FULL), 0);
+        assert_eq!(u8_stream.get_symbol_frequency(STATIC_FULL, 1), 1);
+        let mut u16_stream = IFXBitStreamCompressed::new(&data);
+        assert_eq!(u16_stream.read_compressed_u16(STATIC_FULL), 0);
+        assert_eq!(u16_stream.get_symbol_frequency(STATIC_FULL, 1), 1);
+        let mut u32_stream = IFXBitStreamCompressed::new(&data);
+        assert_eq!(u32_stream.read_compressed_u32(STATIC_FULL), 0);
+        assert_eq!(u32_stream.get_symbol_frequency(STATIC_FULL, 1), 1);
     }
 
     #[test]
