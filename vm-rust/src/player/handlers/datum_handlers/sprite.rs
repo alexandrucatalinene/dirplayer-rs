@@ -108,7 +108,7 @@ extern "C" {
     #[wasm_bindgen(js_name = "dirplayer_ruffleCallFrame")]
     fn ruffle_call_frame(sprite_num: i32, frame: i32);
     #[wasm_bindgen(js_name = "dirplayer_ruffleGetVariable", catch)]
-    fn ruffle_get_variable(sprite_num: i32, path: &str) -> Result<JsValue, JsValue>;
+    fn ruffle_get_variable(sprite_num: i32, path: &str, preserve_scalars: bool) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = "dirplayer_ruffleSetVariable", catch)]
     fn ruffle_set_variable(sprite_num: i32, path: &str, value: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = "dirplayer_ruffleCallFunction", catch)]
@@ -1015,32 +1015,11 @@ impl SpriteDatumHandlers {
                     // root_flash_path for why bare names don't resolve.
                     let rooted = root_flash_path(&path);
 
-                    // In Director, getVariable(path, 0) returns an object reference.
-                    // But if the Flash variable is a simple string/number, Director
-                    // returns the value directly. We check via GetVariable first:
-                    // if it returns a JS string, return as Datum::String so that
-                    // stringp() works. If it returns an object or undefined, return
-                    // a FlashObjectRef for setCallback/call usage.
-                    if let Ok(val) = ruffle_get_variable(sn as i32, &rooted) {
-                        if val.is_string() {
-                            let s = val.as_string().unwrap();
-                            // Ruffle's GetVariable ALWAYS returns a string, coercing
-                            // an AS OBJECT to "[object Object]" / "[type Object]" /
-                            // "[object MovieClip]". The object form
-                            // (getVariable(path, 0)) must return a FlashObjectRef for
-                            // those, NOT the coercion text — DGS does
-                            // `objMain = getVariable("objMain", 0)` then
-                            // `objMain.setBaseUrls(...)` (a method call). Only a
-                            // genuine primitive string returns as Datum::String.
-                            let is_object_coercion =
-                                s.starts_with("[object ") || s.starts_with("[type ");
-                            if !is_object_coercion {
-                                return reserve_player_mut(|player| {
-                                    Ok(player.alloc_datum(Datum::String(s)))
-                                });
-                            }
+                    // Scalar values are returned directly; objects retain a bound handle.
+                    if let Ok(val) = ruffle_get_variable(sn as i32, &rooted, true) {
+                        if let Some(datum) = super::super::flash_variable::value_to_datum(&val, true) {
+                            return reserve_player_mut(|player| Ok(player.alloc_datum(datum)));
                         }
-                        // Object / object-coercion / undefined → FlashObjectRef.
                     }
                     // Return a sprite-bound FlashObjectRef for use with
                     // setCallback / call / play etc. Never VOID for the object form.
@@ -1070,32 +1049,11 @@ impl SpriteDatumHandlers {
                     return Ok(DatumRef::Void);
                 }
 
-                match ruffle_get_variable(sn as i32, &root_flash_path(&path)) {
+                match ruffle_get_variable(sn as i32, &root_flash_path(&path), true) {
                     Ok(val) => {
-                        // Convert the AS value to a Lingo datum. GetVariable's
-                        // value form (2nd arg non-zero) isn't string-only — an AS
-                        // number or boolean must come back as a comparable value,
-                        // not VOID. Neopets DGS state 81 polls
-                        // `getVariable("preloaderTranslationSuccess", 1) = 1`,
-                        // where the AS var is a Number/Boolean; returning VOID for
-                        // those (`as_string()` is None) made the comparison never
-                        // true and stalled the loader. Bools → Int(0/1), integral
-                        // Numbers → Int, else Float, matching the callFunction
-                        // converter that already let `includeIsLoaded() = 1` work.
-                        let datum = if let Some(s) = val.as_string() {
-                            Datum::String(s)
-                        } else if let Some(b) = val.as_bool() {
-                            Datum::Int(if b { 1 } else { 0 })
-                        } else if let Some(n) = val.as_f64() {
-                            if n.fract() == 0.0 && n.abs() < i32::MAX as f64 {
-                                Datum::Int(n as i32)
-                            } else {
-                                Datum::Float(n)
-                            }
-                        } else {
-                            Datum::Void
-                        };
-                        return reserve_player_mut(|player| Ok(player.alloc_datum(datum)));
+                        if let Some(datum) = super::super::flash_variable::value_to_datum(&val, false) {
+                            return reserve_player_mut(|player| Ok(player.alloc_datum(datum)));
+                        }
                     }
                     Err(e) => warn!("sprite.getVariable error: {:?}", e),
                 }

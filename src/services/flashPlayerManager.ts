@@ -1189,7 +1189,7 @@ function translateLevel0(path: string): string {
 // `createFlashInstance` / `bridgeCallMethod`) still works; only
 // Lingo-driven Flash interactivity is degraded.
 
-function getVariable(spriteNum: number, path: string): string | null {
+function getVariable(spriteNum: number, path: string, preserveScalars = false): string | number | boolean | null {
   const key = instanceKey(spriteNum);
   const instance = instances.get(key);
   if (!instance || !instance.ready) {
@@ -1216,7 +1216,9 @@ function getVariable(spriteNum: number, path: string): string | null {
     // its GetVariable method isn't visible on the isolated-world element — route
     // the read through the synchronous bridge instead.
     if (instance.bridgeId) {
-      return bridgeGetVariableSync(instance.bridgeId, translateLevel0(path));
+      return preserveScalars
+        ? bridgeGetVariableSync(instance.bridgeId, translateLevel0(path), true)
+        : bridgeGetVariableSync(instance.bridgeId, translateLevel0(path));
     }
     const val = instance.rufflePlayer.GetVariable(translateLevel0(path));
     return val;
