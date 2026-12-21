@@ -184,10 +184,13 @@ function bridgeCallSync(payload: Record<string, unknown>): unknown {
   return msg.result;
 }
 
+export function bridgeGetVariableSync(playerId: string, path: string): string | null;
+export function bridgeGetVariableSync(playerId: string, path: string, preserveScalars: true): string | number | boolean | null;
 export function bridgeGetVariableSync(
   playerId: string,
   path: string,
-): string | null {
+  preserveScalars = false,
+): string | number | boolean | null {
   const r = bridgeCallSync({ method: 'getVariableSync', playerId, args: [path] });
   if (r == null) return null;
   // Only PRIMITIVES are real data here. A Flash variable holding an object
@@ -207,6 +210,7 @@ export function bridgeGetVariableSync(
   // returned as a string, the string will not be a valid object reference."
   // (Director 11.5 Scripting Dictionary, getVariable().)
   if (typeof r === 'object') return null;
+  if (preserveScalars && (typeof r === 'boolean' || typeof r === 'number')) return r;
   return String(r);
 }
 
