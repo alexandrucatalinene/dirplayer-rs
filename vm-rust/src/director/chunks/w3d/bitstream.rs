@@ -87,7 +87,7 @@ impl IFXBitStreamCompressed {
             }
             return raw as u8; // NO SwapBits8 on fast path
         }
-        let mut u_value = self.read_symbol_dispatch(0x500);
+        let mut u_value = self.read_symbol_dispatch(0x500) - 1;
         Self::swap_bits8(&mut u_value);
         u_value as u8
     }
@@ -382,7 +382,7 @@ impl IFXBitStreamCompressed {
             self.increment_position();
         }
 
-        u_value
+        u_value + 1
     }
 
     // ─── Bit I/O ───
@@ -574,5 +574,51 @@ mod tests {
         assert_eq!(IFXBitStreamCompressed::new(&data).read_compressed_u8(STATIC_FULL + 3), 2);
         assert_eq!(IFXBitStreamCompressed::new(&data).read_compressed_u16(STATIC_FULL + 3), 2);
         assert_eq!(IFXBitStreamCompressed::new(&data).read_compressed_u32(STATIC_FULL + 3), 2);
+        let data = [0; 8];
+        assert_eq!(IFXBitStreamCompressed::new(&data).read_compressed_u8(STATIC_FULL + 3), 0);
+        assert_eq!(IFXBitStreamCompressed::new(&data).read_compressed_u16(STATIC_FULL + 3), 0);
+        assert_eq!(IFXBitStreamCompressed::new(&data).read_compressed_u32(STATIC_FULL + 3), 0);
+    }
+
+    #[test]
+    fn static_reference_sequence_including_underflow() {
+        let data = [0, 255, 42, 199, 17, 84, 219, 59, 94, 163, 78, 100, 128, 9, 3, 111];
+        let mut stream = IFXBitStreamCompressed::new(&data);
+        for (range, expected) in [(3, 0), (5, 0), (7, 0), (13, 5), (257, 81), (16382, 13784)] {
+            assert_eq!(stream.read_compressed_u32(STATIC_FULL + range), expected);
+        }
+        assert_eq!(stream.read_u8(), 6);
+    }
+
+    #[test]
+    fn raw_reads_after_unaligned_static_decode_match_reference() {
+        let data = [0, 255, 42, 199, 17, 84, 219, 59, 94, 163, 78, 100, 128, 9, 3, 111];
+        let mut stream = IFXBitStreamCompressed::new(&data);
+        assert_eq!(stream.read_compressed_u32(STATIC_FULL + 3), 0);
+        assert_eq!(stream.read_u8(), 64);
+        assert_eq!(stream.read_u16(), 32511);
+        assert_eq!(stream.underflow, 2);
+        assert_eq!(stream.read_u32(), 2877457172);
+    }
+
+    #[test]
+    fn raw_fast_path_crosses_word_boundary_unaligned() {
+        let data = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc];
+        let mut stream = IFXBitStreamCompressed::new(&data);
+        stream.seek_to_bit(28);
+        assert_eq!(stream.read_u8(), 0xa7);
+        assert_eq!(stream.read_u8(), 0xc9);
+    }
+
+    #[test]
+    fn raw_contexts_and_dynamic_escape_remain_unchanged() {
+        let data = [5, 0, 0, 0, 255, 37, 8, 90, 3, 111, 225, 12, 24, 90, 0];
+        assert_eq!(IFXBitStreamCompressed::new(&data).read_compressed_u8(CONTEXT8), 5);
+        assert_eq!(IFXBitStreamCompressed::new(&data).read_compressed_u16(MAX_RANGE), 5);
+        assert_eq!(IFXBitStreamCompressed::new(&data).read_compressed_u32(MAX_RANGE), 5);
+        let mut stream = IFXBitStreamCompressed::new(&data);
+        for _ in 0..5 {
+            assert_eq!(stream.read_compressed_u32(1), 5);
+        }
     }
 }
