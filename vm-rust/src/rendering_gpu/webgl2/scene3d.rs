@@ -8,7 +8,7 @@
 // takes "the first" camera/light/node out of a map. That is a plausible cause of
 // a 3D view coming out from the wrong angle, so it is reverted until the
 // order-dependent lookups are found and made explicit.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use wasm_bindgen::JsValue;
 use web_sys::{
     WebGl2RenderingContext, WebGlFramebuffer, WebGlProgram, WebGlTexture,
@@ -62,6 +62,21 @@ struct MemberGpuData {
     /// never alpha-tested. See `SOFT_ALPHA_FRACTION`.
     soft_alpha_textures: std::collections::HashSet<Symbol>,
 }
+
+/// Which depth pass a single mesh of a model node is drawn in. Director
+/// classifies per surface, not per model: an opaque body mesh and a separate
+/// alpha-plane mesh of the same model must not share a pass, or the opaque
+/// mesh loses depth writes and its back faces show through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MeshDrawPass {
+    Opaque,
+    Cutout,
+    Transparent,
+}
+
+/// Empty alpha / soft-alpha sets for members whose GPU data is not built yet.
+const EMPTY_ALPHA_TEXTURES: HashSet<Symbol> = HashSet::new();
+const EMPTY_SOFT_ALPHA_TEXTURES: HashSet<Symbol> = HashSet::new();
 
 /// 3D shader program with uniform locations
 struct Shader3d {
@@ -2252,8 +2267,9 @@ void main() {
                 //   occludes the translucent water planes instead of being sorted behind
                 //   them (the logs were turning blue when they drifted off-centre).
                 // - transparent (opacity < 1, e.g. water2 blend=50): pass 2, back-to-front.
-                let mut transparent_nodes: Vec<(&W3dNode, f32)> = Vec::new(); // (node, distance_to_camera)
-                let mut cutout_nodes: Vec<&W3dNode> = Vec::new();
+                let mut opaque_meshes: Vec<(&W3dNode, usize)> = Vec::new();
+                let mut cutout_meshes: Vec<(&W3dNode, usize)> = Vec::new();
+                let mut transparent_meshes: Vec<(&W3dNode, usize, f32)> = Vec::new();
 
                 // Sort: skybox nodes first so they render before scene geometry
                 let mut sorted_model_nodes: Vec<&W3dNode> = model_nodes.iter().copied().collect();
@@ -2266,102 +2282,97 @@ void main() {
                 for model_node in &sorted_model_nodes {
                     if let Some(rs) = runtime_state {
                         if let Some(&vis_mode) = rs.node_visibility.get(&model_node.name) {
-                            if vis_mode == 0 { continue; } // #none → skip
+                            if vis_mode == 0 { continue; } // #none → skip whole node
                         }
                     }
-                    // Check if this model is transparent
-                    let opacity = self.get_model_opacity(scene, model_node, runtime_state);
-                    // Translucent (blend<100) OR a script-marked `transparent` shader
-                    // (soft alpha blend, e.g. the galaxy glow plane at blend=100) →
-                    // transparent pass, sorted back-to-front. Without the transparent-shader
-                    // branch such a plane fell to the cutout pass and rendered as a hard
-                    // opaque disk instead of a soft glow.
-                    // Director gates transparency on shader.blend (default 100 = opaque)
-                    // and shader.transparent, NOT on the W3D material's opacity field. A model
-                    // is only actually see-through when the surface isn't an opaque textured
-                    // solid — so an OPAQUE diffuse texture forces the opaque pass regardless of
-                    // a low material opacity OR a `.transparent = 1` flag. This fixes two cases:
-                    //   * finalDrive `chassis` (material opacity 0.2, opaque camo) — was 20%
-                    //     see-through, showing the passengers through the car body.
-                    //   * LEGO SuperSonic — its shaders inherit Director's default
-                    //     `transparent = TRUE` (at blend=100 = opaque); tracking that flag
-                    //     dumped every opaque-textured prop into the depth-off transparent pass,
-                    //     so warehouse boxes/coils rendered as floating dark solids.
-                    // Genuine translucents (galaxy glow's alpha texture, plain-colour water)
-                    // have no opaque texture, so they stay in the transparent pass.
-                    //
-                    // A soft-alpha texture (a smooth alpha ramp, not a cutout mask) is
-                    // translucent on its own account, whatever the material opacity says:
-                    // the alpha-tested cutout pass would snap its ramp to on/off. AreaZero's
-                    // MenuScanLines camera filter is exactly this — opacity 1.0, but 55% of
-                    // its atlas texels carry intermediate alpha, so it was rendering as solid
-                    // black bars instead of a vignette.
-                    let has_soft_alpha = self.model_has_soft_alpha_texture(scene, model_node, &member_key, runtime_state);
-                    // An additive surface is never opaque, whatever its texture looks
-                    // like: it ADDS to the framebuffer, so it must be drawn blended and
-                    // after the geometry it sits on top of. AreaZero's MenuCharacter FX
-                    // (MuzzleFlash, BulletStreak*, Particle*, Smoke*, VisorAdd, …) bind
-                    // an opaque texture, so the `!has_opaque_texture` test dropped all 28
-                    // of them into the OPAQUE pass, where they wrote depth and drew
-                    // nothing.
-                    // An #add TEXTURE LAYER is a multi-texture blend INSIDE the
-                    // material - that layer adds onto the layers beneath it. It does
-                    // not mean the surface composites additively against the
-                    // framebuffer. The additive idiom this test exists for is the
-                    // one named above: shader.blend driven to 0 (opacity ~0), which
-                    // would otherwise make the model invisible.
-                    //
-                    // age-of-speed's car chassis is opacity 1.0 with an additive
-                    // detail layer; treating it as framebuffer-additive drew every
-                    // car blown-out white. Require the idiom, not just the layer.
-                    let is_additive = opacity < 0.999
-                        && self.model_is_additive(scene, model_node, runtime_state);
-                    let wants_transparent = Self::model_uses_transparent_shader(model_node, runtime_state)
-                        || opacity < 0.999
-                        || has_soft_alpha
-                        || is_additive;
-                    let is_transparent = wants_transparent
-                        && (has_soft_alpha
-                            || is_additive
-                            || !self.model_has_opaque_texture(scene, model_node, &member_key, runtime_state));
-
-                    // One-shot per (member, model): which of the three passes this
-                    // model lands in, and the inputs that decided it. Deduped through
-                    // a thread-local because `shader` holds a shared borrow of `self`
-                    // for the whole of this function.
-                    if is_transparent {
-                        let world_matrix = self.accumulate_transform_with_state(scene, model_node, runtime_state);
-                        let dx = world_matrix[12] - camera_pos[0];
-                        let dy = world_matrix[13] - camera_pos[1];
-                        let dz = world_matrix[14] - camera_pos[2];
-                        transparent_nodes.push((model_node, dx*dx + dy*dy + dz*dz));
-                        continue;
+                    let resource = if !model_node.model_resource_name.is_empty() {
+                        model_node.model_resource_name
+                    } else {
+                        model_node.resource_name
+                    };
+                    let mesh_count = self
+                        .member_data
+                        .get(&member_key)
+                        .and_then(|gpu| gpu.mesh_groups.get(&resource))
+                        .map(|meshes| meshes.len())
+                        .unwrap_or(1);
+                    let world_matrix =
+                        self.accumulate_transform_with_state(scene, model_node, runtime_state);
+                    let dx = world_matrix[12] - camera_pos[0];
+                    let dy = world_matrix[13] - camera_pos[1];
+                    let dz = world_matrix[14] - camera_pos[2];
+                    let distance = dx * dx + dy * dy + dz * dz;
+                    for mesh_idx in 0..mesh_count {
+                        let pass = Self::mesh_draw_pass(
+                            scene,
+                            model_node,
+                            mesh_idx,
+                            runtime_state,
+                            |name| {
+                                self.member_data
+                                    .get(&member_key)
+                                    .map_or(false, |gpu| gpu.textures.contains_key(name))
+                            },
+                            self.member_data
+                                .get(&member_key)
+                                .map(|gpu| &gpu.alpha_textures)
+                                .unwrap_or(&EMPTY_ALPHA_TEXTURES),
+                            self.member_data
+                                .get(&member_key)
+                                .map(|gpu| &gpu.soft_alpha_textures)
+                                .unwrap_or(&EMPTY_SOFT_ALPHA_TEXTURES),
+                        );
+                        match pass {
+                            MeshDrawPass::Opaque => opaque_meshes.push((model_node, mesh_idx)),
+                            MeshDrawPass::Cutout => cutout_meshes.push((model_node, mesh_idx)),
+                            MeshDrawPass::Transparent => {
+                                transparent_meshes.push((model_node, mesh_idx, distance))
+                            }
+                        }
                     }
-                    if self.model_has_alpha_texture(scene, model_node, &member_key, runtime_state) {
-                        // Opaque material but alpha-keyed texture → cutout (alpha-tested
-                        // opaque draw); keep depth writes so it occludes translucent water.
-                        cutout_nodes.push(model_node);
-                        continue;
-                    }
-
-                    self.draw_model_node(gl, shader, scene, model_node, &member_key, runtime_state, &view_matrix, &projection_matrix, false);
                 }
 
-                // PASS 1b: Cutout geometry — opaque pass with alpha-test discard so
-                // transparent texels write neither colour nor depth (hard edges, but
-                // correct occlusion vs. the translucent water planes).
-                if !cutout_nodes.is_empty() {
+                // PASS 1: Render opaque meshes (skybox first, then scene), depth writes on.
+                for (model_node, mesh_idx) in &opaque_meshes {
+                    self.draw_model_node(
+                        gl,
+                        shader,
+                        scene,
+                        model_node,
+                        &member_key,
+                        runtime_state,
+                        &view_matrix,
+                        &projection_matrix,
+                        false,
+                        Some(*mesh_idx),
+                    );
+                }
+
+                // PASS 1b: Cutout meshes — alpha-tested opaque draw, depth writes on, so
+                // they occlude translucent water instead of being sorted behind it.
+                if !cutout_meshes.is_empty() {
                     gl.depth_mask(true);
                     gl.uniform1f(shader.u_alpha_threshold.as_ref(), 0.5);
-                    for model_node in &cutout_nodes {
-                        self.draw_model_node(gl, shader, scene, model_node, &member_key, runtime_state, &view_matrix, &projection_matrix, false);
+                    for (model_node, mesh_idx) in &cutout_meshes {
+                        self.draw_model_node(
+                            gl,
+                            shader,
+                            scene,
+                            model_node,
+                            &member_key,
+                            runtime_state,
+                            &view_matrix,
+                            &projection_matrix,
+                            false,
+                            Some(*mesh_idx),
+                        );
                     }
                     gl.uniform1f(shader.u_alpha_threshold.as_ref(), 0.0);
                 }
 
-                // PASS 2: Render transparent geometry (back-to-front, no depth writes)
-                if !transparent_nodes.is_empty() {
-                    transparent_nodes.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                // PASS 2: Render transparent meshes back-to-front, no depth writes.
+                if !transparent_meshes.is_empty() {
+                    transparent_meshes.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
                     gl.depth_mask(false); // Disable depth writes for transparent objects
                     gl.enable(WebGl2RenderingContext::BLEND);
                     gl.blend_func_separate(
@@ -2379,9 +2390,19 @@ void main() {
                         WebGl2RenderingContext::ONE,
                         WebGl2RenderingContext::ONE_MINUS_SRC_ALPHA,
                     );
-
-                    for (model_node, _dist) in &transparent_nodes {
-                        self.draw_model_node(gl, shader, scene, model_node, &member_key, runtime_state, &view_matrix, &projection_matrix, true);
+                    for (model_node, mesh_idx) in &transparent_meshes {
+                        self.draw_model_node(
+                            gl,
+                            shader,
+                            scene,
+                            model_node,
+                            &member_key,
+                            runtime_state,
+                            &view_matrix,
+                            &projection_matrix,
+                            true,
+                            Some(*mesh_idx),
+                        );
                     }
 
                     gl.depth_mask(true);
@@ -2894,6 +2915,10 @@ void main() {
         view_matrix: &[f32; 16],
         projection_matrix: &[f32; 16],
         force_blend: bool,
+        /// When set, only this mesh index of the node is drawn — used by the
+        /// per-mesh depth passes so opaque meshes of a model keep writing depth
+        /// while its alpha planes blend without it.
+        mesh_filter: Option<usize>,
     ) {
         let resource = if !model_node.model_resource_name.is_empty() {
             model_node.model_resource_name
@@ -3006,6 +3031,9 @@ void main() {
 
             if let Some(mesh_group) = gpu_data.mesh_groups.get(&resource) {
                 for (mesh_idx, mesh_buf) in mesh_group.iter().enumerate() {
+                    if mesh_filter.is_some_and(|f| f != mesh_idx) {
+                        continue;
+                    }
                     let bound = self.bind_material_for_mesh(
                         gl, shader, scene, model_node,
                         res_info, mesh_idx, member_key, runtime_state, force_blend,
@@ -3170,7 +3198,6 @@ void main() {
     }
 
     fn get_model_opacity(
-        &self,
         scene: &W3dScene,
         model_node: &W3dNode,
         runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>,
@@ -3361,6 +3388,118 @@ void main() {
     }
 
     /// Compile post-processing shader for bloom (lazy init)
+    fn mesh_shader_names(
+       scene: &W3dScene,
+       model_node: &W3dNode,
+       mesh_idx: usize,
+       runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>,
+    ) -> Vec<Symbol> {
+       let mut names: Vec<Symbol> = Vec::new();
+       if let Some(rs) = runtime_state {
+           if let Some(n) = Self::node_shader_override(rs, model_node.name, Some(mesh_idx)) {
+               names.push(*n);
+           }
+           if let Some(n) = Self::node_shader_override(rs, model_node.name, None) {
+               names.push(*n);
+           }
+       }
+       if !model_node.shader_name.as_str().is_empty() {
+           names.push(model_node.shader_name);
+       }
+       let resource = if !model_node.model_resource_name.is_empty() {
+           &model_node.model_resource_name
+       } else {
+           &model_node.resource_name
+       };
+       if let Some(res_info) = scene.model_resources.get(resource) {
+           let direct = res_info
+               .shader_bindings
+               .iter()
+               .find(|b| mesh_idx < b.mesh_bindings.len() && !b.mesh_bindings[mesh_idx].is_empty());
+           if let Some(binding) = direct {
+               names.push(binding.mesh_bindings[mesh_idx].clone());
+           } else if let Some(binding) = res_info
+               .shader_bindings
+               .iter()
+               .find(|b| b.mesh_bindings.iter().any(|n| !n.is_empty()))
+           {
+               names.push(
+                   binding
+                       .mesh_bindings
+                       .iter()
+                       .find(|n| !n.is_empty())
+                       .unwrap()
+                       .clone(),
+               );
+           }
+       }
+       names.retain(|n| !n.as_str().is_empty());
+       names
+    }
+
+    fn mesh_draw_pass<L: Fn(&Symbol) -> bool>(
+       scene: &W3dScene,
+       model_node: &W3dNode,
+       mesh_idx: usize,
+       runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>,
+       texture_loaded: L,
+       alpha_textures: &HashSet<Symbol>,
+       soft_alpha_textures: &HashSet<Symbol>,
+    ) -> MeshDrawPass {
+       let rs = runtime_state;
+
+       // Resolve this mesh's own textures: opaque cover, alpha key, soft-alpha ramp.
+       let mut opaque_cover = false;
+       let mut has_alpha = false;
+       let mut has_soft_alpha = false;
+       for name in Self::mesh_shader_names(scene, model_node, mesh_idx, rs) {
+           if let Some(sh) = Self::find_shader_ci(&scene.shaders, name) {
+               for layer in &sh.texture_layers {
+                   if layer.tex_mode == 4 || layer.tex_mode == 6 {
+                       continue;
+                   }
+                   if soft_alpha_textures.contains(&layer.name) {
+                       has_soft_alpha = true;
+                   } else if alpha_textures.contains(&layer.name) {
+                       has_alpha = true;
+                   } else if texture_loaded(&layer.name) {
+                       opaque_cover = true;
+                   }
+               }
+           }
+       }
+
+       // Soft-alpha ramps always blend, whatever the material opacity says.
+       if has_soft_alpha {
+           return MeshDrawPass::Transparent;
+       }
+       // The shader.blend=0 additive idiom with opacity < 1 adds to the
+       // framebuffer — blended pass. An additive *detail* layer alone is not
+       // the idiom (age-of-speed's chassis stays opaque).
+       if rs.map_or(false, |rs| Self::model_is_additive(scene, model_node, rs)) {
+           if Self::get_model_opacity(scene, model_node, rs) < 0.999 {
+               return MeshDrawPass::Transparent;
+           }
+       }
+       // Opaque diffuse cover beats material opacity and the transparent flag.
+       if opaque_cover {
+           return MeshDrawPass::Opaque;
+       }
+       // Script-marked `.transparent = 1` surfaces blend softly.
+       if rs.map_or(false, |rs| Self::model_uses_transparent_shader(model_node, rs)) {
+           return MeshDrawPass::Transparent;
+       }
+       // Material-driven translucency.
+       if Self::get_model_opacity(scene, model_node, rs) < 1.0 {
+           return MeshDrawPass::Transparent;
+       }
+       // Alpha-keyed texture → alpha-tested cutout, depth writes stay on.
+       if has_alpha {
+           return MeshDrawPass::Cutout;
+       }
+       MeshDrawPass::Opaque
+    }
+
     fn ensure_pp_shader(&mut self, context: &WebGL2Context) -> Result<(), JsValue> {
         if self.pp_shader.is_some() { return Ok(()); }
 
@@ -4489,7 +4628,6 @@ void main() {
     /// texture layer. Such a model must reach the blended pass regardless of
     /// `shader.blend`, which the additive idiom deliberately sets to 0.
     fn model_is_additive(
-        &self,
         scene: &W3dScene,
         node: &W3dNode,
         runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>,
