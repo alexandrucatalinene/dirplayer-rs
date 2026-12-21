@@ -602,6 +602,31 @@ mod tests {
     }
 
     #[test]
+    fn static_dynamic_and_raw_interleaving_matches_reference() {
+        let data = [180, 32, 220, 232, 175, 131, 197, 200, 20, 214, 12, 52, 0, 135, 246, 4];
+        for context in [1, STATIC_FULL - 1, STATIC_FULL] {
+            let mut stream = IFXBitStreamCompressed::new(&data);
+            assert_eq!(stream.read_compressed_u32(STATIC_FULL + 3), 0);
+            assert_ne!((stream.low, stream.high, stream.underflow), (0, 0xffff, 0));
+            for expected in [225, 168, 150, 135] {
+                assert_eq!(stream.read_compressed_u8(context), expected);
+            }
+            assert_eq!(stream.read_u8(), 184);
+            for expected in [135, 135, 135, 94] {
+                assert_eq!(stream.read_compressed_u8(context), expected);
+            }
+            assert_eq!(stream.read_compressed_u32(STATIC_FULL + 5), 1);
+            for expected in [135, 150, 168, 135] {
+                assert_eq!(stream.read_compressed_u8(context), expected);
+            }
+            assert_eq!(stream.read_u16(), 38340);
+            assert_eq!(stream.read_u32(), 2102503529);
+            assert_eq!(stream.get_symbol_frequency(context, 136), 6);
+            assert_eq!(stream.get_symbol_frequency(context, 0), 6);
+        }
+    }
+
+    #[test]
     fn raw_fast_path_crosses_word_boundary_unaligned() {
         let data = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc];
         let mut stream = IFXBitStreamCompressed::new(&data);
