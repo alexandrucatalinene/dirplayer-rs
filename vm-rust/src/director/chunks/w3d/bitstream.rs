@@ -563,3 +563,16 @@ impl IFXBitStreamCompressed {
         context != CONTEXT8 && context <= STATIC_FULL
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_compressed_values_are_zero_based_for_all_widths() {
+        let data = [0xff; 8];
+        assert_eq!(IFXBitStreamCompressed::new(&data).read_compressed_u8(STATIC_FULL + 3), 2);
+        assert_eq!(IFXBitStreamCompressed::new(&data).read_compressed_u16(STATIC_FULL + 3), 2);
+        assert_eq!(IFXBitStreamCompressed::new(&data).read_compressed_u32(STATIC_FULL + 3), 2);
+    }
+}
