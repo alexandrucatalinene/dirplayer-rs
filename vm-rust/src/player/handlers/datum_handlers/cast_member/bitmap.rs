@@ -12,7 +12,8 @@ pub struct BitmapMemberHandlers {}
 impl BitmapMemberHandlers {
     pub fn decode_image_bitmap(bytes: &[u8]) -> Option<(Bitmap, u16, u16)> {
         let img = image::load_from_memory(bytes).ok()?.to_rgba8();
-        let (w, h) = (img.width() as u16, img.height() as u16);
+        let w = u16::try_from(img.width()).ok()?;
+        let h = u16::try_from(img.height()).ok()?;
         if w == 0 || h == 0 {
             return None;
         }
@@ -497,7 +498,7 @@ mod tests {
         symbols::symbol_table::init_symbol_table,
         testing::{run_test, TestPlayer},
     };
-    use std::cell::RefCell;
+    use std::{cell::RefCell, io::Cursor};
 
     const PNG_2X2: &[u8] = &[
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
@@ -591,6 +592,17 @@ mod tests {
         assert_eq!((w, h), (2, 2));
         assert_eq!(bitmap.data.len(), 16);
         assert!(BitmapMemberHandlers::decode_image_bitmap(b"not an image").is_none());
+    }
+
+    #[test]
+    fn decode_image_bitmap_rejects_dimensions_above_u16() {
+        let image = image::RgbaImage::from_pixel(65_536, 1, image::Rgba([0, 0, 0, 0]));
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+
+        assert!(BitmapMemberHandlers::decode_image_bitmap(bytes.get_ref()).is_none());
     }
 
     #[test]

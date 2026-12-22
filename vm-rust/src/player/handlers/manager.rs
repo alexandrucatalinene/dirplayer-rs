@@ -952,20 +952,6 @@ impl BuiltInHandlerManager {
             );
             return reserve_player_mut(|player| Ok(player.alloc_datum(Datum::Int(-120))));
         };
-         // Reject images whose dimensions exceed u16 limits (Director's max).
-         // decode_image_bitmap truncates via `as u16`; verify original dimensions.
-         let (orig_w, orig_h) = {
-             let img = match image::load_from_memory(&bytes) {
-                 Ok(img) => img,
-                 Err(_) => {
-                     return reserve_player_mut(|player| Ok(player.alloc_datum(Datum::Int(-120))));
-                 }
-             };
-             (img.width(), img.height())
-         };
-         if orig_w > u16::MAX as u32 || orig_h > u16::MAX as u32 {
-             return reserve_player_mut(|player| Ok(player.alloc_datum(Datum::Int(-120))));
-         };
         bitmap.trim_white_space = trim_white_space;
 
         reserve_player_mut(|player| {

@@ -1,7 +1,7 @@
 //! Scripted moves must not reuse the contact plane at the previous position.
 #![cfg(not(target_arch = "wasm32"))]
 use vm_rust::{
-    director::lingo::datum::{Datum, HavokObjectRef},
+    director::lingo::datum::{Datum, DatumType, HavokObjectRef},
     player::{
         cast_lib::{CastLib, CastLibState, cast_member_ref},
         cast_member::{
@@ -17,6 +17,7 @@ use vm_rust::{
         testing::{TestPlayer, run_test},
     },
 };
+use std::collections::VecDeque;
 fn empty_cast(number: u32) -> CastLib {
     CastLib {
         number,
@@ -99,6 +100,15 @@ fn vector(pos: [f64; 3]) -> DatumRef {
     reserve_player_mut(|p| p.alloc_datum(Datum::Vector(pos)))
 }
 
+fn rotation(axis: [f64; 3], angle: f64) -> DatumRef {
+    reserve_player_mut(|p| {
+        let mut items = VecDeque::new();
+        items.push_back(p.alloc_datum(Datum::Vector(axis)));
+        items.push_back(p.alloc_datum(Datum::Float(angle)));
+        p.alloc_datum(Datum::List(DatumType::List, items, false))
+    })
+}
+
 #[test]
 fn checkpoint_does_not_snap_back_to_the_old_slope_on_the_next_step() {
     run_test(async {
@@ -171,5 +181,17 @@ fn direct_and_corrective_position_changes_release_the_contact() {
                 assert!(rb.resting_normal.is_none(), "{op}");
             });
         }
+    });
+}
+
+#[test]
+fn direct_rotation_releases_the_old_contact() {
+    run_test(async {
+        let (_player, obj) = setup();
+        Handler::set_prop(&obj, "rotation", rotation([0., 1., 0.], 90.)).unwrap();
+
+        world(|s| {
+            assert!(s.rigid_bodies[0].resting_normal.is_none());
+        });
     });
 }
