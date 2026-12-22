@@ -195,3 +195,26 @@ fn direct_rotation_releases_the_old_contact() {
         });
     });
 }
+
+#[test]
+fn scripted_relocation_wakes_a_sleeping_body() {
+    run_test(async {
+        let (_player, obj) = setup();
+        world(|state| {
+            let rb = &mut state.rigid_bodies[0];
+            rb.active = false;
+            rb.sleep_countdown = 0.0;
+            rb.lingo_disturbed = false;
+        });
+
+        Handler::set_prop(&obj, "position", vector([0., 70., -100.])).unwrap();
+
+        world(|state| {
+            let rb = &state.rigid_bodies[0];
+            assert_eq!(rb.position, [0., 70., -100.]);
+            assert!(rb.active);
+            assert_eq!(rb.sleep_countdown, 0.5);
+            assert!(rb.lingo_disturbed);
+        });
+    });
+}

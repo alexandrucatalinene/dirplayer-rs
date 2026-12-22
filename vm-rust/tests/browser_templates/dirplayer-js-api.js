@@ -93,10 +93,10 @@ function flashManager() {
 // that window. Bundle-missing still degrades to no-ops via the catch above.
 flashManager();
 
-export function onFlashMemberLoaded(spriteNum, castLib, castMember, swfData, width, height, pausedAtStart, assertedFrame) {
+export function onFlashMemberLoaded(spriteNum, castLib, castMember, swfData, width, height, pausedAtStart, assertedFrame, sourceBaseUrl) {
   const copy = new Uint8Array(swfData);
   flashManager().then(m => {
-    m.createFlashInstance?.(spriteNum, castLib, castMember, copy, width, height, pausedAtStart, assertedFrame)
+    m.createFlashInstance?.(spriteNum, castLib, castMember, copy, width, height, pausedAtStart, assertedFrame, sourceBaseUrl)
       ?.catch?.(e => console.error('createFlashInstance failed:', e));
   });
 }

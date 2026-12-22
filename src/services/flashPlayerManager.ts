@@ -64,6 +64,18 @@ interface FlashInstance {
 // tiles all use cast 2:1 but show poster frames 2/4/6).
 const instances = new Map<string, FlashInstance>();
 
+const flashCreationGenerations = new Map<number, number>();
+
+function invalidateFlashCreation(spriteNum: number): number {
+  const generation = (flashCreationGenerations.get(spriteNum) ?? 0) + 1;
+  flashCreationGenerations.set(spriteNum, generation);
+  return generation;
+}
+
+function isCurrentFlashCreation(spriteNum: number, generation: number): boolean {
+  return flashCreationGenerations.get(spriteNum) === generation;
+}
+
 // Track pending Flash instance creations so the WASM frame loop can wait for them
 let flashLoadingCount = 0;
 
@@ -757,6 +769,7 @@ export async function createFlashInstance(
 
   // Destroy existing instance for this sprite if any.
   destroyFlashInstance(spriteNum);
+  const creationGeneration = flashCreationGenerations.get(spriteNum)!;
 
   // Per-sprite frame intent is now owned by the Rust sprite
   // (`flash_asserted_frame`) and threaded in as `assertedFrame`, which we pin
@@ -768,6 +781,10 @@ export async function createFlashInstance(
   flashLoadingCount++;
   console.log(`[Flash] Instance ${key} creation started (pending: ${flashLoadingCount})`);
 
+  let player: any;
+  let bridgeId: string | null = null;
+  const container = document.createElement('div');
+
   try {
 
   // Bridge mode: extension content scripts run in an isolated world
@@ -777,8 +794,6 @@ export async function createFlashInstance(
   // talk to it via window.postMessage. See ruffleBridgeClient.ts and
   // public/dirplayer-ruffle-bridge-host.js.
   const bridgeMode = isBridgeRequired();
-  let player: any;
-  let bridgeId: string | null = null;
 
   // Render resolution = the sprite's current on-stage size, so the captured
   // frame is ~1:1 with what dirplayer draws (crisp; no bilinear softening from
@@ -798,7 +813,6 @@ export async function createFlashInstance(
   }
 
   // Hidden container for Ruffle - pixels are read back and composited into dirplayer's canvas
-  const container = document.createElement('div');
   container.style.position = 'absolute';
   container.style.left = '-9999px';
   container.style.top = '-9999px';
@@ -812,6 +826,11 @@ export async function createFlashInstance(
       throw new Error('main-world Ruffle bridge did not become ready');
     }
     bridgeId = await bridgeCreatePlayer();
+    if (!isCurrentFlashCreation(spriteNum, creationGeneration)) {
+      void bridgeDestroyPlayer(bridgeId);
+      container.remove();
+      return;
+    }
     const elem = bridgeFindElement(bridgeId);
     if (!elem) throw new Error('bridge created player but DOM element not found: ' + bridgeId);
     player = elem;
@@ -821,6 +840,10 @@ export async function createFlashInstance(
   } else {
     // Direct mode (page-loaded polyfill, same world as Ruffle).
     const ruffle = await loadRuffle();
+    if (!isCurrentFlashCreation(spriteNum, creationGeneration)) {
+      container.remove();
+      return;
+    }
     player = ruffle.createPlayer();
     player.style.width = `${renderW}px`;
     player.style.height = `${renderH}px`;
@@ -844,6 +867,12 @@ export async function createFlashInstance(
     pausedAtStart,
   };
 
+  if (!isCurrentFlashCreation(spriteNum, creationGeneration)) {
+    try { player.remove?.(); } catch (e) { console.warn(`[Flash] stale player cleanup failed for ${key}:`, e); }
+    if (bridgeId) void bridgeDestroyPlayer(bridgeId);
+    container.remove();
+    return;
+  }
   instances.set(key, instance);
   syncActiveFlashCount();
 
@@ -870,6 +899,7 @@ export async function createFlashInstance(
 
   if (swfOffset < 0) {
     console.error(`No SWF signature (FWS/CWS/ZWS) found in Flash member ${castLib}:${castMember} data (${dataCopy.length} bytes)`);
+    destroyFlashInstance(spriteNum);
     return;
   }
   const actualSwfData = dataCopy.slice(swfOffset);
@@ -933,6 +963,13 @@ export async function createFlashInstance(
   } else {
     const ruffleInstance = player.ruffle();
     await ruffleInstance.load(loadConfig);
+  }
+
+  if (!isCurrentFlashCreation(spriteNum, creationGeneration)) {
+    try { player.remove?.(); } catch (e) { console.warn(`[Flash] stale player cleanup failed for ${key}:`, e); }
+    if (bridgeId) void bridgeDestroyPlayer(bridgeId);
+    container.remove();
+    return;
   }
 
   // Honour Director's `pausedAtStart` Flash member property.
@@ -1009,7 +1046,8 @@ export async function createFlashInstance(
   } finally {
     flashLoadingCount--;
     flashAccessBeforeReady = false;
-    console.log(`[Flash] Instance ${key} fully ready (pending: ${flashLoadingCount})`);
+    if (isCurrentFlashCreation(spriteNum, creationGeneration)) {
+      console.log(`[Flash] Instance ${key} fully ready (pending: ${flashLoadingCount})`);
 
     const live = instances.get(key);
     // Mark ready BEFORE the queue replay so the internal
@@ -1036,6 +1074,11 @@ export async function createFlashInstance(
       } catch (e) {
         console.warn(`[Flash] asserted-frame re-pin failed for ${key}:`, e);
       }
+    }
+    } else {
+      try { player?.remove?.(); } catch (e) { console.warn(`[Flash] stale player cleanup failed for ${key}:`, e); }
+      if (bridgeId) void bridgeDestroyPlayer(bridgeId);
+      container.remove();
     }
   }
 }
@@ -1147,6 +1190,7 @@ function startFrameCapture(key: string): void {
  * Destroy a Flash instance and clean up resources.
  */
 export function destroyFlashInstance(spriteNum: number): void {
+  invalidateFlashCreation(spriteNum);
   const key = instanceKey(spriteNum);
   const instance = instances.get(key);
   if (!instance) return;

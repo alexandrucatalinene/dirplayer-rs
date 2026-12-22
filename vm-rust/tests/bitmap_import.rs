@@ -1,8 +1,10 @@
 //! Import against an in-memory NetManager task, without a movie or network access.
 #![cfg(not(target_arch = "wasm32"))]
 
-use image::{ImageFormat, Rgba, RgbaImage};
+use std::future::Future;
 use std::io::Cursor;
+use std::task::Poll;
+use image::{ImageFormat, Rgba, RgbaImage};
 use vm_rust::{
     director::lingo::datum::Datum,
     player::{
@@ -121,6 +123,46 @@ fn failed_fetch_and_decode_do_not_allocate_members() {
         reserve_player_ref(|p| {
             assert!(p.movie.cast_manager.get_cast(1).unwrap().members.is_empty())
         });
+    });
+}
+
+#[test]
+fn empty_default_cast_slot_accepts_import() {
+    run_test(async {
+        let _player = setup();
+        complete(Ok(image_bytes(4))).await;
+        assert_eq!(import(0, 25).await, 0);
+        reserve_player_ref(|p| {
+            assert!(p.movie.cast_manager.get_cast(1).unwrap().members.contains_key(&25));
+        });
+    });
+}
+
+#[test]
+fn sound_import_rejects_a_member_removed_while_fetching() {
+    run_test(async {
+        let _player = setup();
+        reserve_player_mut(|p| {
+            p.movie
+                .cast_manager
+                .get_cast_mut(1)
+                .create_member_at(2, "sound", &mut p.bitmap_manager)
+                .unwrap();
+        });
+
+        let mut pending = Box::pin(import(1, 2));
+        futures::future::poll_fn(|cx| {
+            match pending.as_mut().poll(cx) {
+                Poll::Pending => Poll::Ready(()),
+                Poll::Ready(_) => panic!("sound import completed before the fetch was fulfilled"),
+            }
+        })
+        .await;
+        reserve_player_mut(|p| {
+            p.movie.cast_manager.get_cast_mut(1).members.remove(&2);
+        });
+        complete(Ok(vec![1, 2, 3])).await;
+        assert_eq!(pending.await, -2);
     });
 }
 

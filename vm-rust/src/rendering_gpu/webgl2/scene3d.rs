@@ -274,6 +274,16 @@ fn default_checker_transform(primitive: &str) -> [f32; 16] {
     transform
 }
 
+fn primitive_visibility_mode(facing: &str) -> u8 {
+    if facing.eq_ignore_ascii_case("back") {
+        2
+    } else if facing.eq_ignore_ascii_case("both") {
+        3
+    } else {
+        1
+    }
+}
+
 impl Scene3dRenderer {
     fn bind_default_checker(
         &self,
@@ -1799,7 +1809,12 @@ void main() {
                 }
             }
             if !tex_bound {
-                gl.uniform1i(shader.u_has_texture.as_ref(), 0);
+                tex_bound = scene.model_resources.values()
+                    .find_map(|info| info.primitive_type.as_deref())
+                    .is_some_and(|primitive| self.bind_default_checker(gl, shader, primitive));
+                if !tex_bound {
+                    gl.uniform1i(shader.u_has_texture.as_ref(), 0);
+                }
             }
 
             // For #wrapPlanar with an identity wrapTransform (the typical
@@ -2832,6 +2847,11 @@ void main() {
         ];
         gl.uniform_matrix4fv_with_f32_array(shader.u_model.as_ref(), false, &identity);
         self.bind_default_material(gl, shader, scene);
+        if let Some(primitive) = scene.model_resources.values()
+            .find_map(|info| info.primitive_type.as_deref())
+        {
+            self.bind_default_checker(gl, shader, primitive);
+        }
 
         if let Some(gpu_data) = self.member_data.get(member_key) {
             for mesh_group in gpu_data.mesh_groups.values() {
@@ -3041,7 +3061,9 @@ void main() {
                 let mode = runtime_state
                     .and_then(|rs| rs.node_visibility.get(&model_node.name))
                     .copied()
-                    .unwrap_or(1); // no entry = default #front
+                    .unwrap_or_else(|| res_info
+                        .map(|info| primitive_visibility_mode(&info.primitive_facing))
+                        .unwrap_or(1));
                 if mode == 2 {
                     // #back — draw ONLY back faces, i.e. cull the front ones.
                     // This is not the same as #both: treating it as "disable
@@ -5910,6 +5932,14 @@ fn mat4_multiply_col_major(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primitive_facing_selects_default_visibility() {
+        assert_eq!(primitive_visibility_mode("front"), 1);
+        assert_eq!(primitive_visibility_mode("back"), 2);
+        assert_eq!(primitive_visibility_mode("BOTH"), 3);
+        assert_eq!(primitive_visibility_mode(""), 1);
+    }
 
     fn layer(name: &str, blend_func: u8) -> W3dTextureLayer {
         W3dTextureLayer {

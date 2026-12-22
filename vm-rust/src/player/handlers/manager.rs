@@ -871,7 +871,7 @@ impl BuiltInHandlerManager {
                 Some(CastMemberType::Bitmap(b)) => Some(ImportTarget::Bitmap(b.image_ref)),
                 Some(CastMemberType::Sound(_)) => Some(ImportTarget::Sound),
                 // Slot zero is reserved. A member number occupies the low 16 bits.
-                None if member_ref.cast_lib > 0
+                None if (0..=i32::from(u16::MAX)).contains(&member_ref.cast_lib)
                     && (1..=i32::from(u16::MAX)).contains(&member_ref.cast_member)
                     && casts.get_cast_or_null(member_ref.cast_lib as u32).is_some() =>
                 {
@@ -925,13 +925,14 @@ impl BuiltInHandlerManager {
                 use crate::director::chunks::sound::SoundChunk;
                 let byte_len = bytes.len();
                 return reserve_player_mut(|player| {
-                    if let Some(member) =
-                        player.movie.cast_manager.find_mut_member_by_ref(&member_ref)
-                    {
-                        if let CastMemberType::Sound(s) = &mut member.member_type {
-                            s.sound = SoundChunk::new(bytes);
-                        }
-                    }
+                    let Some(member) = player.movie.cast_manager.find_mut_member_by_ref(&member_ref)
+                    else {
+                        return Ok(player.alloc_datum(Datum::Int(-2)));
+                    };
+                    let CastMemberType::Sound(s) = &mut member.member_type else {
+                        return Ok(player.alloc_datum(Datum::Int(-2)));
+                    };
+                    s.sound = SoundChunk::new(bytes);
                     debug!(
                         "importFileInto: imported '{}' ({} bytes) into sound member ({}, {})",
                         file_or_url, byte_len, member_ref.cast_lib, member_ref.cast_member

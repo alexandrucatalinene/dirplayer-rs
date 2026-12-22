@@ -14,6 +14,9 @@ pub struct HavokObjectDatumHandlers {}
 fn relocate(rb: &mut crate::player::cast_member::HavokRigidBody, position: [f64; 3]) {
     rb.position = position;
     rb.resting_normal = None;
+    rb.active = true;
+    rb.sleep_countdown = 0.5;
+    rb.lingo_disturbed = true;
 }
 
 impl HavokObjectDatumHandlers {
@@ -212,6 +215,9 @@ impl HavokObjectDatumHandlers {
                     // Update internal quaternion from axis-angle degrees
                     rb.orientation = crate::player::handlers::datum_handlers::cast_member::havok_physics::quat_from_axis_angle_degrees(axis, angle);
                     rb.resting_normal = None;
+                    rb.active = true;
+                    rb.sleep_countdown = 0.5;
+                    rb.lingo_disturbed = true;
                 }
             }
             return Ok(());
@@ -265,6 +271,9 @@ impl HavokObjectDatumHandlers {
                         rb.rotation_angle = angle;
                         rb.orientation = crate::player::handlers::datum_handlers::cast_member::havok_physics::quat_from_axis_angle_degrees(axis, angle);
                         rb.resting_normal = None;
+                        rb.active = true;
+                        rb.sleep_countdown = 0.5;
+                        rb.lingo_disturbed = true;
                         needs_w3d_sync = true;
                     }
                 }

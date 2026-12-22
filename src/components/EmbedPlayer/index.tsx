@@ -66,12 +66,11 @@ export default function EmbedPlayer({width, height, src, externalParams, launchC
       // `<param>` / `data-sw-…` values are the more specific statement of
       // intent, and a curator's command is the general one.
       set_external_params({ ...(launch?.externalParams || {}), ...(externalParams || {}) });
-      // Clear an unused command left by a failed load.
+      set_startup_do_before(launch?.startupDoBefore ?? '');
+      set_startup_do(launch?.startupDo ?? '');
       set_startup_do_after(launch?.startupDoAfter ?? '');
+      set_startup_go(launch?.startupGo ?? 0);
       if (launch) {
-        if (launch.startupDoBefore) set_startup_do_before(launch.startupDoBefore);
-        if (launch.startupDo) set_startup_do(launch.startupDo);
-        if (launch.startupGo) set_startup_go(launch.startupGo);
         if (launch.ignored.length) {
           console.warn('[DirPlayer] launch command: ignored projector-only flags:', launch.ignored.join(', '));
         }
