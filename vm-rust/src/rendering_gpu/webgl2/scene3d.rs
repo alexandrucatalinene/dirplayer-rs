@@ -3184,7 +3184,9 @@ void main() {
         let resolved = Self::resolve_mesh_material(
             scene, model_node, scene.model_resources.get(&resource), mesh_idx,
             runtime_state, &texture_loaded,
-        );
+        ).or_else(|| Self::resolve_legacy_fallback_material(
+            scene, model_node, runtime_state, &texture_loaded,
+        ));
         let Some(resolved) = resolved else { return MeshDrawPass::Opaque };
         let opacity = resolved.material.map_or(1.0, |mat| mat.opacity);
         let diffuse = resolved.diffuse;
@@ -4138,6 +4140,62 @@ void main() {
         gl.uniform1f(shader.u_layer2_intensity.as_ref(), blend_const.clamp(0.0, 1.0));
     }
 
+    fn legacy_fallback_candidates(res_info: &ModelResourceInfo) -> Vec<Symbol> {
+        let mut candidates = Vec::new();
+        for binding in &res_info.shader_bindings {
+            candidates.extend(binding.mesh_bindings.iter().filter(|name| !name.is_empty()).copied());
+            if !binding.name.is_empty() {
+                candidates.push(binding.name);
+            }
+        }
+        candidates.sort_by_key(|name| name.eq_ignore_ascii_case("DefaultShader"));
+        candidates
+    }
+
+    fn resolve_legacy_fallback_material<'a, L: Fn(&Symbol) -> bool>(
+        scene: &'a W3dScene,
+        model_node: &W3dNode,
+        runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>,
+        texture_loaded: &L,
+    ) -> Option<ResolvedMeshMaterial<'a>> {
+        let shader_name = runtime_state
+            .and_then(|rs| Self::node_shader_override(rs, model_node.name, None).copied())
+            .unwrap_or(model_node.shader_name);
+        let primary_shader = Self::find_shader_ci(&scene.shaders, shader_name);
+        let material = primary_shader.and_then(|shader| {
+            Self::find_material_ci(&scene.materials, shader.material_name)
+        });
+        let primary_diffuse = primary_shader.and_then(|shader| {
+            Self::diffuse_layer(&shader.texture_layers, shader.shader_type, texture_loaded)
+                .map(|(_, layer)| layer.name)
+        });
+        let resource = if !model_node.model_resource_name.is_empty() {
+            model_node.model_resource_name
+        } else {
+            model_node.resource_name
+        };
+        let fallback = if primary_diffuse.is_none() {
+            scene.model_resources.get(&resource).and_then(|res_info| {
+                Self::legacy_fallback_candidates(res_info).into_iter().find_map(|name| {
+                    let shader = Self::find_shader_ci(&scene.shaders, name)?;
+                    let diffuse = Self::diffuse_layer(&shader.texture_layers, shader.shader_type, texture_loaded)?;
+                    Some((shader, diffuse.1.name))
+                })
+            })
+        } else {
+            None
+        };
+        let shader = fallback.map(|(shader, _)| shader).or(primary_shader);
+        let diffuse = fallback.map(|(_, name)| name).or(primary_diffuse);
+        shader.map(|shader| ResolvedMeshMaterial {
+            shader: Some(shader),
+            material,
+            diffuse,
+            blend_func: Self::get_first_blend_func(scene, model_node, runtime_state),
+            overridden: false,
+        })
+    }
+
     /// Bind material properties for a model node
     fn bind_material(
         &self,
@@ -4205,17 +4263,7 @@ void main() {
                 &model_node.resource_name
             };
             if let Some(res_info) = scene.model_resources.get(resource) {
-                let mut candidates: Vec<Symbol> = Vec::new();
-                for binding in &res_info.shader_bindings {
-                    for mb in binding.mesh_bindings.iter().filter(|b| !b.is_empty()) {
-                        candidates.push(*mb);
-                    }
-                    if !binding.name.is_empty() {
-                        candidates.push(binding.name);
-                    }
-                }
-                // Stable partition: specific shaders first, DefaultShader last.
-                candidates.sort_by_key(|c| c.eq_ignore_ascii_case("DefaultShader"));
+                let candidates = Self::legacy_fallback_candidates(res_info);
 
                 for cand in &candidates {
                     if tex_bound {
@@ -4287,7 +4335,7 @@ void main() {
         }
 
         // Apply blend mode based on material opacity and first texture layer's blend function
-        let first_blend_func = self.get_first_blend_func(scene, model_node, runtime_state);
+        let first_blend_func = Self::get_first_blend_func(scene, model_node, runtime_state);
         let opacity = w3d_shader_opt
             .and_then(|s| Self::find_material_ci(&scene.materials, s.material_name))
             .map(|m| m.opacity)
@@ -4296,7 +4344,7 @@ void main() {
     }
 
     /// Get the first texture layer's blend_func for a model node
-    fn get_first_blend_func(&self, scene: &W3dScene, node: &W3dNode, runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>) -> u8 {
+    fn get_first_blend_func(scene: &W3dScene, node: &W3dNode, runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>) -> u8 {
         // Consider EVERY shader that can affect this model, not just the node's
         // own `shader_name`. Director binds a material through the model
         // RESOURCE's per-mesh shader bindings; the node field is frequently left
