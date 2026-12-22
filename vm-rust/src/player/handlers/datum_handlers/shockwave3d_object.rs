@@ -2101,52 +2101,12 @@ impl Shockwave3dObjectDatumHandlers {
                                             let ptype = res.primitive_type.as_deref().unwrap_or("");
                                             let is_box = ptype == "box";
                                             let meshes = match ptype {
-<<<<<<< HEAD
-                                                "box" => {
-                                                    // Director convention: width=X, height=Y, length=Z
-                                                    let hx = res.primitive_width / 2.0;  // X half
-                                                    let hy = res.primitive_height / 2.0; // Y half
-                                                    let hz = res.primitive_length / 2.0; // Z half
-                                                    let p = vec![
-                                                        [-hx,-hy,hz],[hx,-hy,hz],[hx,hy,hz],[-hx,hy,hz],
-                                                        [hx,-hy,-hz],[-hx,-hy,-hz],[-hx,hy,-hz],[hx,hy,-hz],
-                                                        [-hx,hy,hz],[hx,hy,hz],[hx,hy,-hz],[-hx,hy,-hz],
-                                                        [-hx,-hy,-hz],[hx,-hy,-hz],[hx,-hy,hz],[-hx,-hy,hz],
-                                                        [hx,-hy,hz],[hx,-hy,-hz],[hx,hy,-hz],[hx,hy,hz],
-                                                        [-hx,-hy,-hz],[-hx,-hy,hz],[-hx,hy,hz],[-hx,hy,-hz],
-                                                    ];
-                                                    let n = vec![
-                                                        [0.0,0.0,1.0],[0.0,0.0,1.0],[0.0,0.0,1.0],[0.0,0.0,1.0],
-                                                        [0.0,0.0,-1.0],[0.0,0.0,-1.0],[0.0,0.0,-1.0],[0.0,0.0,-1.0],
-                                                        [0.0,1.0,0.0],[0.0,1.0,0.0],[0.0,1.0,0.0],[0.0,1.0,0.0],
-                                                        [0.0,-1.0,0.0],[0.0,-1.0,0.0],[0.0,-1.0,0.0],[0.0,-1.0,0.0],
-                                                        [1.0,0.0,0.0],[1.0,0.0,0.0],[1.0,0.0,0.0],[1.0,0.0,0.0],
-                                                        [-1.0,0.0,0.0],[-1.0,0.0,0.0],[-1.0,0.0,0.0],[-1.0,0.0,0.0],
-                                                    ];
-                                                    // Pre-centered UVs, like the other primitives (the shader maps (u, v) to (u+0.5, 0.5-v)).
-                                                    let uv_face = vec![[-0.5,-0.5_f32],[0.5,-0.5],[0.5,0.5],[-0.5,0.5]];
-                                                    let mut uv = Vec::with_capacity(24);
-                                                    for _ in 0..6 { uv.extend_from_slice(&uv_face); }
-                                                    let f = vec![
-                                                        [0u32,1,2],[0,2,3],[4,5,6],[4,6,7],[8,9,10],[8,10,11],
-                                                        [12,13,14],[12,14,15],[16,17,18],[16,18,19],[20,21,22],[20,22,23],
-                                                    ];
-                                                    vec![ClodDecodedMesh {
-                                                        name: s3d_ref.name.clone(),
-                                                        positions: p, normals: n,
-                                                        tex_coords: vec![uv], faces: f,
-                                                        diffuse_colors: vec![], specular_colors: vec![],
-                                                        bone_indices: vec![], bone_weights: vec![],
-                                                    }]
-                                                },
-=======
                                                 "box" => ClodDecodedMesh::new_box(
                                                     s3d_ref.name, res.primitive_width,
                                                     res.primitive_height, res.primitive_length,
                                                     &res.primitive_box,
                                                     &res.primitive_facing,
                                                 ),
->>>>>>> 52623a4e (fix(w3d): Implement subdivided box resource geometry)
                                                 "sphere" => {
                                                     // Exact match to Director's #sphere, verified by dumping pacModel
                                                     // via the meshDeform modifier:
