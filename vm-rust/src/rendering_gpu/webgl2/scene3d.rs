@@ -5902,6 +5902,29 @@ mod tests {
     }
 
     #[test]
+    fn legacy_material_fallback_alpha_uses_the_bound_diffuse() {
+        let (mut scene, mut node) = mesh_scene();
+        node.shader_name = Symbol::empty();
+        scene.materials.clear();
+        scene.model_resources.get_mut(&node.model_resource_name).unwrap().shader_bindings = vec![
+            ModelShaderBinding {
+                name: Symbol::empty(),
+                mesh_bindings: vec![Symbol::from_str("missing"), Symbol::empty()],
+            },
+            ModelShaderBinding {
+                name: Symbol::empty(),
+                mesh_bindings: vec![Symbol::from_str("glass"), Symbol::empty()],
+            },
+        ];
+        let loaded = |name: &Symbol| *name == Symbol::from_str("window");
+        assert!(Scene3dRenderer::resolve_mesh_material(
+            &scene, &node, scene.model_resources.get(&node.model_resource_name), 1, None, &loaded,
+        ).is_none());
+        assert_eq!(pass(&scene, &node, 1, None, &["window"], &["window"], &["window"]), MeshDrawPass::Transparent);
+        assert_eq!(pass(&scene, &node, 1, None, &["window"], &["window"], &[]), MeshDrawPass::Cutout);
+    }
+
+    #[test]
     fn indexed_override_does_not_spill_to_other_meshes() {
         let (mut scene, node) = mesh_scene();
         scene.shaders.push(W3dShader {
