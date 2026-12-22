@@ -74,9 +74,13 @@ enum MeshDrawPass {
     Transparent,
 }
 
-/// Empty alpha / soft-alpha sets for members whose GPU data is not built yet.
-const EMPTY_ALPHA_TEXTURES: HashSet<Symbol> = HashSet::new();
-const EMPTY_SOFT_ALPHA_TEXTURES: HashSet<Symbol> = HashSet::new();
+struct ResolvedMeshMaterial<'a> {
+    shader: Option<&'a W3dShader>,
+    material: Option<&'a W3dMaterial>,
+    diffuse: Option<Symbol>,
+    blend_func: u8,
+    overridden: bool,
+}
 
 /// 3D shader program with uniform locations
 struct Shader3d {
@@ -2270,6 +2274,7 @@ void main() {
                 let mut opaque_meshes: Vec<(&W3dNode, usize)> = Vec::new();
                 let mut cutout_meshes: Vec<(&W3dNode, usize)> = Vec::new();
                 let mut transparent_meshes: Vec<(&W3dNode, usize, f32)> = Vec::new();
+                let empty_alpha_textures = HashSet::new();
 
                 // Sort: skybox nodes first so they render before scene geometry
                 let mut sorted_model_nodes: Vec<&W3dNode> = model_nodes.iter().copied().collect();
@@ -2316,11 +2321,11 @@ void main() {
                             self.member_data
                                 .get(&member_key)
                                 .map(|gpu| &gpu.alpha_textures)
-                                .unwrap_or(&EMPTY_ALPHA_TEXTURES),
+                                .unwrap_or(&empty_alpha_textures),
                             self.member_data
                                 .get(&member_key)
                                 .map(|gpu| &gpu.soft_alpha_textures)
-                                .unwrap_or(&EMPTY_SOFT_ALPHA_TEXTURES),
+                                .unwrap_or(&empty_alpha_textures),
                         );
                         match pass {
                             MeshDrawPass::Opaque => opaque_meshes.push((model_node, mesh_idx)),
@@ -2390,7 +2395,7 @@ void main() {
                         WebGl2RenderingContext::ONE,
                         WebGl2RenderingContext::ONE_MINUS_SRC_ALPHA,
                     );
-                    for (model_node, mesh_idx) in &transparent_meshes {
+                    for (model_node, mesh_idx, _) in &transparent_meshes {
                         self.draw_model_node(
                             gl,
                             shader,
@@ -2915,9 +2920,6 @@ void main() {
         view_matrix: &[f32; 16],
         projection_matrix: &[f32; 16],
         force_blend: bool,
-        /// When set, only this mesh index of the node is drawn — used by the
-        /// per-mesh depth passes so opaque meshes of a model keep writing depth
-        /// while its alpha planes blend without it.
         mesh_filter: Option<usize>,
     ) {
         let resource = if !model_node.model_resource_name.is_empty() {
@@ -3042,7 +3044,7 @@ void main() {
                         self.bind_material(gl, shader, scene, model_node, member_key, runtime_state, force_blend);
                     }
                     // Reflection map last so the per-mesh candidate search can't clobber it.
-                    self.apply_reflection_map(gl, shader, scene, model_node, member_key, runtime_state);
+                    self.apply_reflection_map(gl, shader, scene, model_node, mesh_idx, member_key, runtime_state);
 
                     if mesh_buf.has_bones && has_skeleton_data {
                         gl.uniform1i(shader.u_skinning_enabled.as_ref(), 1);
@@ -3068,7 +3070,7 @@ void main() {
 
                     mesh_buf.bind(gl);
                     // renderStyle: #wire → edge lines, #point → points, else solid.
-                    match Self::mesh_render_style(scene, model_node, mesh_idx, runtime_state) {
+                    match Self::mesh_render_style(scene, model_node, mesh_idx, runtime_state, &|name| gpu_data.textures.contains_key(name)) {
                         1 => mesh_buf.draw_wire(gl),
                         2 => mesh_buf.draw_points(gl),
                         _ => mesh_buf.draw(gl),
@@ -3081,7 +3083,7 @@ void main() {
         if is_skybox {
             gl.enable(WebGl2RenderingContext::CULL_FACE);
             gl.cull_face(WebGl2RenderingContext::FRONT); // restore default
-            gl.depth_mask(true);
+            gl.depth_mask(!force_blend);
             // Restore the world view/projection for subsequent (non-skybox) models.
             gl.uniform_matrix4fv_with_f32_array(shader.u_view.as_ref(), false, view_matrix);
             gl.uniform_matrix4fv_with_f32_array(shader.u_projection.as_ref(), false, projection_matrix);
@@ -3092,7 +3094,6 @@ void main() {
         }
     }
 
-    /// Get the opacity of a model node's material (for transparency sorting).
     /// Look up a per-model shader override.  Returns the first available:
     /// mesh-specific index → index 0 fallback → lowest set index → None.
     ///
@@ -3143,361 +3144,71 @@ void main() {
         })
     }
 
-    /// True if the model's effective shader was explicitly marked `.transparent = 1`
-    /// by the script (tracked in runtime_state.transparent_shaders). Such a model
-    /// alpha-blends softly and belongs in the transparent pass even at full opacity.
-    fn model_uses_transparent_shader(
-        model_node: &W3dNode,
-        runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>,
-    ) -> bool {
-        let rs = match runtime_state { Some(rs) => rs, None => return false };
-        if rs.transparent_shaders.is_empty() { return false; }
-        let name = Self::node_shader_override(rs, model_node.name, None)
-            .copied()
-            .unwrap_or(model_node.shader_name);
-        if name.as_str().is_empty() { return false; }
-        rs.transparent_shaders.contains(&name)
-    }
-
-    /// The `renderStyle` (0=#fill, 1=#wire, 2=#point) a given mesh of this model
-    /// draws with, resolved from the effective shader for `mesh_idx`. Mirrors the
-    /// shader resolution used for materials: per-mesh node override → whole-model
-    /// override → the node's authored shader name. Returns 0 (#fill) when nothing
-    /// set a non-fill style (the common case), so the solid path is unaffected.
-    fn mesh_render_style(
+    fn mesh_render_style<L: Fn(&Symbol) -> bool>(
         scene: &W3dScene,
         model_node: &W3dNode,
         mesh_idx: usize,
         runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>,
+        texture_loaded: &L,
     ) -> u8 {
-        let rs = match runtime_state { Some(rs) => rs, None => return 0 };
+        let Some(rs) = runtime_state else { return 0 };
         if rs.shader_render_style.is_empty() { return 0; }
-        let lookup = |name: &Symbol| -> Option<u8> {
-            if name.as_str().is_empty() { return None; }
-            rs.shader_render_style.get(name).copied()
-        };
-        // Effective shader name for this mesh, most specific first.
-        let mut names: Vec<Symbol> = Vec::new();
-        if let Some(n) = Self::node_shader_override(rs, model_node.name, Some(mesh_idx)) { names.push(*n); }
-        if let Some(n) = Self::node_shader_override(rs, model_node.name, None) { names.push(*n); }
-        if !model_node.shader_name.as_str().is_empty() { names.push(model_node.shader_name); }
         let resource = if !model_node.model_resource_name.is_empty() {
-            &model_node.model_resource_name
+            model_node.model_resource_name
         } else {
-            &model_node.resource_name
+            model_node.resource_name
         };
-        if let Some(res_info) = scene.model_resources.get(resource) {
-            for b in &res_info.shader_bindings {
-                for s in &b.mesh_bindings { names.push(*s); }
-            }
-        }
-        for n in &names {
-            if let Some(st) = lookup(n) { return st; }
-        }
-        0
-    }
-
-    fn get_model_opacity(
-        scene: &W3dScene,
-        model_node: &W3dNode,
-        runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>,
-    ) -> f32 {
-        // 1. Check node-level shader override
-        let effective_shader_name = runtime_state
-            .and_then(|rs| Self::node_shader_override(rs, model_node.name, None).copied())
-            .unwrap_or(model_node.shader_name);
-        if !effective_shader_name.as_str().is_empty() {
-            if let Some(w3d_shader) = Self::find_shader_ci(&scene.shaders, effective_shader_name) {
-                if let Some(mat) = Self::find_material_ci(&scene.materials, w3d_shader.material_name) {
-                    return mat.opacity;
-                }
-                if let Some(mat) = Self::find_material_ci(&scene.materials, w3d_shader.name) {
-                    return mat.opacity;
-                }
-            }
-        }
-        // 2. Check per-mesh shader bindings from model resource
-        let resource = if !model_node.model_resource_name.is_empty() {
-            &model_node.model_resource_name
-        } else {
-            &model_node.resource_name
-        };
-        if let Some(res_info) = scene.model_resources.get(resource) {
-            for binding in &res_info.shader_bindings {
-                for shader_name in &binding.mesh_bindings {
-                    if let Some(w3d_shader) = Self::find_shader_ci(&scene.shaders, *shader_name) {
-                        let mat = if !w3d_shader.material_name.is_empty() {
-                            Self::find_material_ci(&scene.materials, w3d_shader.material_name)
-                        } else {
-                            Self::find_material_ci(&scene.materials, w3d_shader.name)
-                        };
-                        if let Some(mat) = mat {
-                            if mat.opacity < 0.999 {
-                                return mat.opacity; // Any transparent mesh → whole model is transparent
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // 3. Check per-mesh runtime shader overrides
-        if let Some(rs) = runtime_state {
-            if let Some(shader_map) = rs.node_shaders.get(&model_node.name) {
-                for shader_name in shader_map.values() {
-                    if let Some(w3d_shader) = Self::find_shader_ci(&scene.shaders, *shader_name) {
-                        let mat = if !w3d_shader.material_name.is_empty() {
-                            Self::find_material_ci(&scene.materials, w3d_shader.material_name)
-                        } else {
-                            Self::find_material_ci(&scene.materials, w3d_shader.name)
-                        };
-                        if let Some(mat) = mat {
-                            if mat.opacity < 0.999 {
-                                return mat.opacity;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        1.0 // Default opaque
-    }
-
-    /// Check if a model's shader references any texture that has alpha data.
-    /// Used to route such models to the transparent rendering pass.
-    /// True if the model is covered by a fully-OPAQUE diffuse texture (a bound texture
-    /// layer whose image has no alpha). Director gates transparency on shader.blend
-    /// (default 100 = opaque), NOT on the W3D material's opacity field — so a textured
-    /// solid like finalDrive's `chassis` (material opacity 0.2, opaque camo texture)
-    /// must render solid, not 20% see-through. A genuinely translucent surface is a
-    /// plain colour material or an alpha texture, which this returns false for.
-    fn model_has_opaque_texture(
-        &self,
-        scene: &W3dScene,
-        model_node: &W3dNode,
-        member_key: &(i32, i32),
-        runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>,
-    ) -> bool {
-        let gpu_data = match self.member_data.get(member_key) { Some(d) => d, None => return false };
-        let mut shader_names: Vec<Symbol> = Vec::new();
-        if let Some(rs) = runtime_state {
-            if let Some(m) = rs.node_shaders.get(&model_node.name) { shader_names.extend(m.values().copied()); }
-        }
-        if !model_node.shader_name.as_str().is_empty() { shader_names.push(model_node.shader_name); }
-        let resource = if !model_node.model_resource_name.is_empty() { &model_node.model_resource_name } else { &model_node.resource_name };
-        if let Some(res_info) = scene.model_resources.get(resource) {
-            for b in &res_info.shader_bindings { for s in &b.mesh_bindings { shader_names.push(*s); } }
-        }
-        for shader_name in &shader_names {
-            if let Some(sh) = Self::find_shader_ci(&scene.shaders, *shader_name) {
-                for layer in &sh.texture_layers {
-                    if layer.tex_mode == 4 || layer.tex_mode == 6 {
-                        continue;
-                    }
-                    let lname = layer.name.to_lowercase();
-                    // A loaded texture that is NOT flagged as carrying alpha = opaque cover.
-                    if gpu_data.textures.contains_key(&Symbol::from_str(&lname)) && !gpu_data.alpha_textures.contains(&Symbol::from_str(&lname)) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn model_has_alpha_texture(
-        &self,
-        scene: &W3dScene,
-        model_node: &W3dNode,
-        member_key: &(i32, i32),
-        runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>,
-    ) -> bool {
-        self.model_binds_texture_in(scene, model_node, member_key, runtime_state, false)
-    }
-
-    /// True when a texture bound to this model has a smooth alpha ramp (not a
-    /// binary cutout mask). Such a model must go to the blended transparent pass
-    /// even at material opacity 1.0 — alpha-testing it would quantise the ramp.
-    fn model_has_soft_alpha_texture(
-        &self,
-        scene: &W3dScene,
-        model_node: &W3dNode,
-        member_key: &(i32, i32),
-        runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>,
-    ) -> bool {
-        self.model_binds_texture_in(scene, model_node, member_key, runtime_state, true)
-    }
-
-    /// Shared walk of every shader that can affect `model_node`, testing whether
-    /// any of its texture layers names a texture in the alpha (or soft-alpha) set.
-    fn model_binds_texture_in(
-        &self,
-        scene: &W3dScene,
-        model_node: &W3dNode,
-        member_key: &(i32, i32),
-        runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>,
-        soft_only: bool,
-    ) -> bool {
-        let gpu_data = match self.member_data.get(member_key) {
-            Some(d) => d,
-            None => return false,
-        };
-        let set = if soft_only { &gpu_data.soft_alpha_textures } else { &gpu_data.alpha_textures };
-        if set.is_empty() { return false; }
-
-        // Collect all shader names that affect this model
-        let mut shader_names: Vec<Symbol> = Vec::new();
-
-        // 1. Per-node shader override
-        if let Some(rs) = runtime_state {
-            if let Some(shader_map) = rs.node_shaders.get(&model_node.name) {
-                shader_names.extend(shader_map.values().cloned());
-            }
-        }
-        // 2. Node-level shader
-        if !model_node.shader_name.is_empty() {
-            shader_names.push(model_node.shader_name.clone());
-        }
-        // 3. Model resource shader bindings
-        let resource = if !model_node.model_resource_name.is_empty() {
-            &model_node.model_resource_name
-        } else {
-            &model_node.resource_name
-        };
-        if let Some(res_info) = scene.model_resources.get(resource) {
-            for binding in &res_info.shader_bindings {
-                for mesh_shader in &binding.mesh_bindings {
-                    shader_names.push(mesh_shader.clone());
-                }
-            }
-        }
-
-        // Check if any shader's texture layers reference an alpha texture
-        for shader_name in &shader_names {
-            if let Some(w3d_shader) = Self::find_shader_ci(&scene.shaders, *shader_name) {
-                for layer in &w3d_shader.texture_layers {
-                    if layer.tex_mode == 4 || layer.tex_mode == 6 {
-                        continue;
-                    }
-                    if set.contains(&layer.name) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    /// Compile post-processing shader for bloom (lazy init)
-    fn mesh_shader_names(
-       scene: &W3dScene,
-       model_node: &W3dNode,
-       mesh_idx: usize,
-       runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>,
-    ) -> Vec<Symbol> {
-       let mut names: Vec<Symbol> = Vec::new();
-       if let Some(rs) = runtime_state {
-           if let Some(n) = Self::node_shader_override(rs, model_node.name, Some(mesh_idx)) {
-               names.push(*n);
-           }
-           if let Some(n) = Self::node_shader_override(rs, model_node.name, None) {
-               names.push(*n);
-           }
-       }
-       if !model_node.shader_name.as_str().is_empty() {
-           names.push(model_node.shader_name);
-       }
-       let resource = if !model_node.model_resource_name.is_empty() {
-           &model_node.model_resource_name
-       } else {
-           &model_node.resource_name
-       };
-       if let Some(res_info) = scene.model_resources.get(resource) {
-           let direct = res_info
-               .shader_bindings
-               .iter()
-               .find(|b| mesh_idx < b.mesh_bindings.len() && !b.mesh_bindings[mesh_idx].is_empty());
-           if let Some(binding) = direct {
-               names.push(binding.mesh_bindings[mesh_idx].clone());
-           } else if let Some(binding) = res_info
-               .shader_bindings
-               .iter()
-               .find(|b| b.mesh_bindings.iter().any(|n| !n.is_empty()))
-           {
-               names.push(
-                   binding
-                       .mesh_bindings
-                       .iter()
-                       .find(|n| !n.is_empty())
-                       .unwrap()
-                       .clone(),
-               );
-           }
-       }
-       names.retain(|n| !n.as_str().is_empty());
-       names
+        Self::resolve_mesh_material(
+            scene, model_node, scene.model_resources.get(&resource), mesh_idx,
+            runtime_state, texture_loaded,
+        )
+            .and_then(|resolved| resolved.shader)
+            .and_then(|shader| rs.shader_render_style.get(&shader.name).copied())
+            .unwrap_or(0)
     }
 
     fn mesh_draw_pass<L: Fn(&Symbol) -> bool>(
-       scene: &W3dScene,
-       model_node: &W3dNode,
-       mesh_idx: usize,
-       runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>,
-       texture_loaded: L,
-       alpha_textures: &HashSet<Symbol>,
-       soft_alpha_textures: &HashSet<Symbol>,
+        scene: &W3dScene,
+        model_node: &W3dNode,
+        mesh_idx: usize,
+        runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>,
+        texture_loaded: L,
+        alpha_textures: &HashSet<Symbol>,
+        soft_alpha_textures: &HashSet<Symbol>,
     ) -> MeshDrawPass {
-       let rs = runtime_state;
-
-       // Resolve this mesh's own textures: opaque cover, alpha key, soft-alpha ramp.
-       let mut opaque_cover = false;
-       let mut has_alpha = false;
-       let mut has_soft_alpha = false;
-       for name in Self::mesh_shader_names(scene, model_node, mesh_idx, rs) {
-           if let Some(sh) = Self::find_shader_ci(&scene.shaders, name) {
-               for layer in &sh.texture_layers {
-                   if layer.tex_mode == 4 || layer.tex_mode == 6 {
-                       continue;
-                   }
-                   if soft_alpha_textures.contains(&layer.name) {
-                       has_soft_alpha = true;
-                   } else if alpha_textures.contains(&layer.name) {
-                       has_alpha = true;
-                   } else if texture_loaded(&layer.name) {
-                       opaque_cover = true;
-                   }
-               }
-           }
-       }
-
-       // Soft-alpha ramps always blend, whatever the material opacity says.
-       if has_soft_alpha {
-           return MeshDrawPass::Transparent;
-       }
-       // The shader.blend=0 additive idiom with opacity < 1 adds to the
-       // framebuffer — blended pass. An additive *detail* layer alone is not
-       // the idiom (age-of-speed's chassis stays opaque).
-       if rs.map_or(false, |rs| Self::model_is_additive(scene, model_node, rs)) {
-           if Self::get_model_opacity(scene, model_node, rs) < 0.999 {
-               return MeshDrawPass::Transparent;
-           }
-       }
-       // Opaque diffuse cover beats material opacity and the transparent flag.
-       if opaque_cover {
-           return MeshDrawPass::Opaque;
-       }
-       // Script-marked `.transparent = 1` surfaces blend softly.
-       if rs.map_or(false, |rs| Self::model_uses_transparent_shader(model_node, rs)) {
-           return MeshDrawPass::Transparent;
-       }
-       // Material-driven translucency.
-       if Self::get_model_opacity(scene, model_node, rs) < 1.0 {
-           return MeshDrawPass::Transparent;
-       }
-       // Alpha-keyed texture → alpha-tested cutout, depth writes stay on.
-       if has_alpha {
-           return MeshDrawPass::Cutout;
-       }
-       MeshDrawPass::Opaque
+        let resource = if !model_node.model_resource_name.is_empty() {
+            model_node.model_resource_name
+        } else {
+            model_node.resource_name
+        };
+        let resolved = Self::resolve_mesh_material(
+            scene, model_node, scene.model_resources.get(&resource), mesh_idx,
+            runtime_state, &texture_loaded,
+        );
+        let Some(resolved) = resolved else { return MeshDrawPass::Opaque };
+        let opacity = resolved.material.map_or(1.0, |mat| mat.opacity);
+        let diffuse = resolved.diffuse;
+        if resolved.blend_func == 1 {
+            return MeshDrawPass::Transparent;
+        }
+        if let Some(name) = diffuse {
+            if soft_alpha_textures.contains(&name) {
+                return MeshDrawPass::Transparent;
+            }
+            if !alpha_textures.contains(&name) {
+                return MeshDrawPass::Opaque;
+            }
+        }
+        let marked_transparent = resolved.shader.is_some_and(|shader| {
+            runtime_state.is_some_and(|rs| rs.transparent_shaders.contains(&shader.name))
+        });
+        if marked_transparent || opacity < 1.0 {
+            return MeshDrawPass::Transparent;
+        }
+        if diffuse.is_some_and(|name| alpha_textures.contains(&name)) {
+            return MeshDrawPass::Cutout;
+        }
+        MeshDrawPass::Opaque
     }
 
     fn ensure_pp_shader(&mut self, context: &WebGL2Context) -> Result<(), JsValue> {
@@ -4086,6 +3797,30 @@ void main() {
             })
     }
 
+    fn diffuse_layer<'a, L: Fn(&Symbol) -> bool>(
+        layers: &'a [W3dTextureLayer],
+        shader_type: W3dShaderType,
+        texture_loaded: &L,
+    ) -> Option<(usize, &'a W3dTextureLayer)> {
+        for (index, layer) in layers.iter().enumerate() {
+            if layer.name.is_empty() || !texture_loaded(&layer.name)
+                || layer.tex_mode == 4 || layer.tex_mode == 6
+                || (shader_type == W3dShaderType::NormalMap && (index == 0 || index == 2))
+            {
+                continue;
+            }
+            let lower = layer.name.as_str().to_lowercase();
+            let baked = (lower.contains("lightmap") || lower.contains("shadow"))
+                && layers.iter().skip(index + 1).any(|later| {
+                    !later.name.is_empty() && texture_loaded(&later.name)
+                });
+            if !baked {
+                return Some((index, layer));
+            }
+        }
+        None
+    }
+
     /// Resolve all texture layers for a shader: diffuse, extra blend layers, and specular map.
     /// Categorizes layers by tex_mode: 0/5 = diffuse, 6 = specular, others = diffuse.
     /// Extra layers (beyond the first diffuse) are returned with proper blend modes.
@@ -4107,6 +3842,8 @@ void main() {
         };
 
         let mut diffuse_name = String::new();
+        let diffuse_index = Self::diffuse_layer(layers, shader_type, &|name| gpu_data.textures.contains_key(name))
+            .map(|(index, _)| index);
 
         // A #normalMap shader fixes its layer roles by slot: 1 = normal map,
         // 2 = diffuse, 3 = specular. Tangent-space normal mapping isn't
@@ -4161,11 +3898,7 @@ void main() {
             // Require corroboration from position: only a layer AFTER the first
             // usable one can be baked lighting. Phosphor's lightmap sits in a later
             // slot, so its case is unaffected; a lone texture is always the diffuse.
-            let is_baked_lighting = (lower.contains("lightmap") || lower.contains("shadow"))
-                && (result.diffuse.is_some() || layers.iter().skip(layer_idx + 1).any(|l| {
-                    !l.name.is_empty() && gpu_data.textures.contains_key(&l.name)
-                }));
-            if !is_baked_lighting && result.diffuse.is_none() {
+            if diffuse_index == Some(layer_idx) {
                 result.diffuse = Some(tex);
                 result.diffuse_is_opaque = !gpu_data.alpha_textures.contains(&layer.name);
                 diffuse_name = lower;
@@ -4367,25 +4100,32 @@ void main() {
         shader: &Shader3d,
         scene: &W3dScene,
         model_node: &W3dNode,
+        mesh_idx: usize,
         member_key: &(i32, i32),
         runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>,
     ) {
-        // Resolve the model's SINGLE primary shader exactly as `model.shader`
-        // (get_model_prop) does — that is the shader the reflectionMap helper was
-        // assigned to. Scanning every shader the model's resource references is
-        // wrong: house models share one model-resource whose bindings include the
-        // glass's `roofshad`, so a broad scan applied the reflection (and its 50%
-        // sky blend) to every surface and washed the scene white.
-        let shader_name = match Self::resolve_model_primary_shader(scene, model_node, runtime_state) {
-            Some(s) => s,
-            None => return,
+        // Indexed overrides cannot reuse the model getter's representative shader:
+        // its reflection would leak onto meshes with different shaders.
+        let gpu_data = match self.member_data.get(member_key) { Some(d) => d, None => return };
+        let shader_name = if runtime_state.is_some_and(|rs| rs.node_shaders_indexed.contains(&model_node.name)) {
+            let resource = if !model_node.model_resource_name.is_empty() {
+                model_node.model_resource_name
+            } else {
+                model_node.resource_name
+            };
+            Self::resolve_mesh_material(
+                scene, model_node, scene.model_resources.get(&resource), mesh_idx, runtime_state,
+                &|name| gpu_data.textures.contains_key(name),
+            ).and_then(|resolved| resolved.shader.map(|sh| sh.name))
+        } else {
+            Self::resolve_model_primary_shader(scene, model_node, runtime_state)
         };
+        let Some(shader_name) = shader_name else { return };
         let refl = Self::find_shader_ci(&scene.shaders, shader_name)
             .and_then(|sh| sh.texture_layers.iter()
                 .find(|l| l.tex_mode == 4 && !l.name.is_empty())
                 .map(|l| (l.name.clone(), l.blend_const)));
         let (tex_name, blend_const) = match refl { Some(x) => x, None => return };
-        let gpu_data = match self.member_data.get(member_key) { Some(d) => d, None => return };
         let tex = match gpu_data.textures.get(&Symbol::from_str(&tex_name.to_lowercase())) {
             Some(t) => t,
             None => return,
@@ -4624,39 +4364,119 @@ void main() {
         first.blend_func
     }
 
-    /// True when a model composites additively — its shader carries an `#add`
-    /// texture layer. Such a model must reach the blended pass regardless of
-    /// `shader.blend`, which the additive idiom deliberately sets to 0.
-    fn model_is_additive(
-        scene: &W3dScene,
-        node: &W3dNode,
+    fn resolve_node_material<'a, L: Fn(&Symbol) -> bool>(
+        scene: &'a W3dScene,
+        model_node: &W3dNode,
+        mesh_idx: usize,
         runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>,
-    ) -> bool {
-        let mut names: Vec<Symbol> = Vec::new();
-        if let Some(rs) = runtime_state {
-            if let Some(map) = rs.node_shaders.get(&node.name) {
-                names.extend(map.values().cloned());
-            }
-        }
-        if !node.shader_name.is_empty() {
-            names.push(node.shader_name);
-        }
-        let resource = if !node.model_resource_name.is_empty() {
-            &node.model_resource_name
-        } else {
-            &node.resource_name
-        };
-        if let Some(res_info) = scene.model_resources.get(resource) {
-            for binding in &res_info.shader_bindings {
-                names.extend(binding.mesh_bindings.iter().cloned());
-            }
-        }
-        names.iter().any(|n| {
-            Self::find_shader_ci(&scene.shaders, *n)
-                .map(Self::effective_blend_func)
-                .map(|func| func == 1)
-                .unwrap_or(false)
+        texture_loaded: &L,
+    ) -> Option<ResolvedMeshMaterial<'a>> {
+        let name = runtime_state
+            .and_then(|rs| Self::node_shader_override(rs, model_node.name, Some(mesh_idx)))
+            .copied()
+            .unwrap_or(model_node.shader_name);
+        let shader = Self::find_shader_ci(&scene.shaders, name)?;
+        let material = (!shader.material_name.is_empty())
+            .then(|| Self::find_material_ci(&scene.materials, shader.material_name)).flatten()
+            .or_else(|| Self::find_material_ci(&scene.materials, shader.name));
+        let diffuse = Self::diffuse_layer(&shader.texture_layers, shader.shader_type, texture_loaded)
+            .map(|(_, layer)| layer.name);
+        if material.is_none() && diffuse.is_none() { return None; }
+        Some(ResolvedMeshMaterial {
+            shader: Some(shader), material, diffuse,
+            blend_func: Self::effective_blend_func(shader), overridden: false,
         })
+    }
+
+    fn resolve_mesh_material<'a, L: Fn(&Symbol) -> bool>(
+        scene: &'a W3dScene,
+        model_node: &W3dNode,
+        res_info: Option<&ModelResourceInfo>,
+        mesh_idx: usize,
+        runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>,
+        texture_loaded: &L,
+    ) -> Option<ResolvedMeshMaterial<'a>> {
+        if let Some(name) = runtime_state
+            .and_then(|rs| Self::node_shader_override(rs, model_node.name, Some(mesh_idx)))
+        {
+            if let Some(shader) = Self::find_shader_ci(&scene.shaders, *name) {
+                let material = (!shader.material_name.is_empty())
+                    .then(|| Self::find_material_ci(&scene.materials, shader.material_name)).flatten()
+                    .or_else(|| Self::find_material_ci(&scene.materials, shader.name));
+                let diffuse = Self::diffuse_layer(&shader.texture_layers, shader.shader_type, texture_loaded)
+                    .map(|(_, layer)| layer.name);
+                return Some(ResolvedMeshMaterial {
+                    shader: Some(shader), material, diffuse,
+                    blend_func: Self::effective_blend_func(shader), overridden: true,
+                });
+            }
+        }
+
+        let Some(res_info) = res_info else {
+            return Self::resolve_node_material(scene, model_node, mesh_idx, runtime_state, texture_loaded);
+        };
+        let mut candidate_names: Vec<Symbol> = Vec::new();
+        let mut default_candidates: Vec<Symbol> = Vec::new();
+        for binding in &res_info.shader_bindings {
+            if let Some(&name) = binding.mesh_bindings.get(mesh_idx).filter(|n| !n.is_empty()) {
+                if name == BuiltInSymbol::DefaultShader
+                    || binding.name.as_str().eq_ignore_ascii_case("default")
+                {
+                    default_candidates.push(name);
+                } else {
+                    candidate_names.push(name);
+                }
+            }
+        }
+        candidate_names.extend(default_candidates);
+        if candidate_names.is_empty() {
+            for binding in &res_info.shader_bindings {
+                if let Some(first) = binding.mesh_bindings.iter().find(|b| !b.is_empty()) {
+                    candidate_names.push(*first);
+                    break;
+                }
+            }
+        }
+        let effective_shader_name = runtime_state
+            .and_then(|rs| Self::node_shader_override(rs, model_node.name, Some(mesh_idx)))
+            .copied()
+            .unwrap_or(model_node.shader_name);
+        if !effective_shader_name.is_empty() {
+            candidate_names.push(effective_shader_name);
+        }
+        for binding in &res_info.shader_bindings {
+            if !binding.name.is_empty() {
+                candidate_names.push(binding.name);
+            }
+        }
+        candidate_names.sort_by_key(|name| name.eq_ignore_ascii_case("DefaultShader"));
+
+        let mut best: Option<ResolvedMeshMaterial<'a>> = None;
+        for candidate in &candidate_names {
+            if candidate.is_empty() { continue; }
+            let shader = Self::resolve_shader_candidate_ci(scene, *candidate);
+            let material = Self::resolve_material_candidate_ci(scene, *candidate)
+                .or_else(|| shader.filter(|s| !s.material_name.is_empty())
+                    .and_then(|s| Self::find_material_ci(&scene.materials, s.material_name)))
+                .or_else(|| shader.and_then(|s| Self::find_material_ci(&scene.materials, s.name)));
+            if best.is_none() && !(*candidate == BuiltInSymbol::DefaultShader && candidate_names.len() > 1) {
+                if let Some(material) = material {
+                    best = Some(ResolvedMeshMaterial {
+                        shader, material: Some(material), diffuse: None,
+                        blend_func: shader.map(Self::effective_blend_func).unwrap_or(0), overridden: false,
+                    });
+                }
+            }
+            if let Some(shader) = shader {
+                if let Some((_, layer)) = Self::diffuse_layer(&shader.texture_layers, shader.shader_type, texture_loaded) {
+                    return Some(ResolvedMeshMaterial {
+                        shader: Some(shader), material, diffuse: Some(layer.name),
+                        blend_func: Self::effective_blend_func(shader), overridden: false,
+                    });
+                }
+            }
+        }
+        best.or_else(|| Self::resolve_node_material(scene, model_node, mesh_idx, runtime_state, texture_loaded))
     }
 
     /// Bind material for a specific mesh index using model resource shader bindings
@@ -4672,225 +4492,54 @@ void main() {
         runtime_state: Option<&crate::player::cast_member::Shockwave3dRuntimeState>,
         force_blend: bool,
     ) -> bool {
-        // Check per-mesh shader override first (from Lingo shaderList[I] = shaderRef)
-        if let Some(override_name) = runtime_state
-            .and_then(|rs| Self::node_shader_override(rs, model_node.name, Some(mesh_idx)))
-        {
-            if let Some(w3d_shader) = Self::find_shader_ci(&scene.shaders, Symbol::from_str(override_name.as_str())) {
-                let mat = if !w3d_shader.material_name.is_empty() {
-                    Self::find_material_ci(&scene.materials, w3d_shader.material_name)
-                } else { None }
-                    .or_else(|| Self::find_material_ci(&scene.materials, w3d_shader.name));
-                if let Some(m) = mat {
-                    self.set_material_uniforms(gl, shader, m);
-                } else {
-                    gl.uniform4f(shader.u_diffuse_color.as_ref(), 0.8, 0.8, 0.8, 1.0);
-                    gl.uniform4f(shader.u_ambient_color.as_ref(), 0.2, 0.2, 0.2, 1.0);
-                    gl.uniform4f(shader.u_specular_color.as_ref(), 0.0, 0.0, 0.0, 1.0);
-                    gl.uniform4f(shader.u_emissive_color.as_ref(), 0.0, 0.0, 0.0, 1.0);
-                    gl.uniform1f(shader.u_shininess.as_ref(), 0.0);
-                    gl.uniform1f(shader.u_opacity.as_ref(), 1.0);
-                }
-                let mut tex_bound = false;
-                let mut diffuse_is_opaque = false;
-                let mut _has_lightmap_layer = false;
-                if let Some(gpu_data) = self.member_data.get(member_key) {
-                    let layers = Self::find_texture_layers(&w3d_shader.texture_layers, gpu_data, w3d_shader.shader_type);
-                    diffuse_is_opaque = layers.diffuse_is_opaque;
-                    _has_lightmap_layer = !layers.extra_layers.is_empty();
-                    tex_bound = Self::bind_texture_layers(gl, shader, &layers);
-                }
-                let is_prim = res_info.and_then(|r| r.primitive_type.as_ref()).is_some();
-                if !tex_bound && is_prim {
-                    // Fall back to Director's default checkerboard for primitives only
-                    if let Some(tex) = &self.default_checker_texture {
-                        gl.active_texture(WebGl2RenderingContext::TEXTURE0);
-                        gl.bind_texture(WebGl2RenderingContext::TEXTURE_2D, Some(tex));
-                        gl.uniform1i(shader.u_has_texture.as_ref(), 1);
-                        gl.uniform1i(shader.u_diffuse_tex.as_ref(), 0);
-                        tex_bound = true;
-                    } else {
-                        gl.uniform1i(shader.u_has_texture.as_ref(), 0);
-                    }
-                }
-                // IFX default: white diffuse for textured models unless useDiffuseWithTexture
-                if tex_bound && !w3d_shader.use_diffuse_with_texture {
-                    gl.uniform4f(shader.u_diffuse_color.as_ref(), 1.0, 1.0, 1.0, 1.0);
-                }
-                // effective_blend_func, not layer 0: Director's additive idiom puts
-                // the #add on a LATER layer (layer 0 is #blend at constant 0).
-                let first_bf = Self::effective_blend_func(w3d_shader);
-                let opacity = mat.map(|m| m.opacity).unwrap_or(1.0);
-                Self::apply_blend_mode(gl, shader, opacity, diffuse_is_opaque, first_bf, force_blend);
-                return true;
-            }
-        }
+        let gpu_data = self.member_data.get(member_key);
+        let Some(resolved) = Self::resolve_mesh_material(
+            scene, model_node, res_info, mesh_idx, runtime_state,
+            &|name| gpu_data.is_some_and(|gpu| gpu.textures.contains_key(name)),
+        ) else { return false };
 
-        let res_info = match res_info {
-            Some(r) => r,
-            None => return false,
-        };
-
-        // Per-mesh shader candidates, SPECIFIC ONES FIRST.
-        //
-        // A resource usually carries two bindings: an auto-generated "default"
-        // one whose mesh entries are all DefaultShader, and the real one naming
-        // the mesh's actual shader (Rasterwerks dm_acheron_bluffs:
-        // `default=[DefaultShader,…]` and `_light_bunker=[si_fi_28_30C,…]`).
-        // `shader_bindings` lists default FIRST, and the loop below returns on
-        // the first candidate that binds a texture — so DefaultShader won every
-        // time it happened to hold textures and the mesh's real shader was never
-        // reached, leaving the whole map rendering with DefaultShader's
-        // leftovers (no VMtl/si_fi shader ever reached find_texture_layers).
-        //
-        // Same set as before, just ordered: DefaultShader entries go last so
-        // they still act as the fallback they were meant to be. Mirrors the
-        // "skip DefaultShader as best_material when there are more specific
-        // candidates" rule applied to material selection below.
-        let mut candidate_names: Vec<Symbol> = Vec::new();
-        let mut default_candidates: Vec<Symbol> = Vec::new();
-        for binding in &res_info.shader_bindings {
-            if mesh_idx < binding.mesh_bindings.len() && !binding.mesh_bindings[mesh_idx].is_empty() {
-                let name = binding.mesh_bindings[mesh_idx].clone();
-                if name == BuiltInSymbol::DefaultShader
-                    || binding.name.as_str().eq_ignore_ascii_case("default")
-                {
-                    default_candidates.push(name);
-                } else {
-                    candidate_names.push(name);
-                }
-            }
-        }
-        candidate_names.extend(default_candidates);
-
-        // If this mesh slot has no explicit shader, inherit the lowest-indexed
-        // mesh's shader BEFORE falling back to the resource's auto-generated
-        // "<res>_Shader" default. Director's #plane is 2 meshes; a resource that
-        // carries a single shader (e.g. frog01's cloned wheel: shaderList[1]=wheelS)
-        // puts it on mesh 0 only, leaving mesh 1's binding empty. Director shows the
-        // same shader on both faces ([wheelS, wheelS]); without this, dirplayer's
-        // mesh 1 fell back to the default shader (checker/untextured), so the
-        // camera-facing wheel face rendered with no wheel texture → "no wheels".
-        // Mirrors node_shader_override's lowest-index fallback for the resource path.
-        if candidate_names.is_empty() {
-            for binding in &res_info.shader_bindings {
-                if let Some(first) = binding.mesh_bindings.iter().find(|b| !b.is_empty()) {
-                    candidate_names.push(first.clone());
-                    break;
-                }
-            }
-        }
-
-        // Per-mesh: query THIS mesh's override (not the whole model). Passing None here
-        // leaked mesh 0's shader onto every unset mesh — the LEGO minifig legs (mesh 2,
-        // no override) inherited the head shader (mesh 0) and rendered yellow. A single
-        // whole-model `shaderList = shader` is still honored: node_shader_override's
-        // Some(idx) branch returns mesh 0 when it's the sole override.
-        let effective_shader_name = runtime_state
-            .and_then(|rs| Self::node_shader_override(rs, model_node.name, Some(mesh_idx)))
-            .cloned()
-            .unwrap_or_else(|| Symbol::from_str(&model_node.shader_name.clone().to_string()));
-        if !effective_shader_name.as_str().is_empty() {
-            candidate_names.push(Symbol::from_str(&effective_shader_name.as_str()));
-        }
-
-        for binding in &res_info.shader_bindings {
-            if !binding.name.is_empty() {
-                candidate_names.push(binding.name.clone());
-            }
-        }
-
-        // DefaultShader last. It is the generic fallback every exporter writes into
-        // the "default" binding group, and it usually carries a DefaultTexture — so
-        // when it is tried FIRST it binds that placeholder and wins, and the model's
-        // real material is never reached. The `best_material` selection below
-        // already guards against DefaultShader; the TEXTURE search did not, so a
-        // member whose DefaultTexture happens to have image data rendered entirely
-        // in the placeholder. AreaZero's Level1 does exactly that — the whole hangar
-        // drew flat white while passes from other members on the same sprite (the
-        // FPS weapon view) looked correct.
-        //
-        // Stable sort: everything else keeps its authored order, DefaultShader moves
-        // to the end, and it still wins when it is the only candidate.
-        candidate_names.sort_by_key(|c| c.eq_ignore_ascii_case("DefaultShader"));
-
-        let mut best_material: Option<&W3dMaterial> = None;
-        let mut best_blend_func = 0u8;
-
-        for candidate in &candidate_names {
-            if candidate.is_empty() {
-                continue;
-            }
-
-            let w3d_shader = Self::resolve_shader_candidate_ci(scene, *candidate);
-            let mat = Self::resolve_material_candidate_ci(scene, *candidate)
-                .or_else(|| {
-                    w3d_shader.and_then(|s| {
-                        if !s.material_name.is_empty() {
-                            Self::find_material_ci(&scene.materials, s.material_name)
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .or_else(|| w3d_shader.and_then(|s| Self::find_material_ci(&scene.materials, s.name)));
-
-            // Skip DefaultShader as best_material when there are more specific candidates.
-            // DefaultShader often has white default material that overrides model-specific
-            // materials (e.g., cloned models with yellow emissive from their source member).
-            if best_material.is_none() && !(*candidate == BuiltInSymbol::DefaultShader && candidate_names.len() > 1) {
-                best_material = mat;
-                // See effective_blend_func: an #add layer anywhere makes the
-                // surface additive, and it is never layer 0 in Director's idiom.
-                best_blend_func = w3d_shader
-                    .map(|s| Self::effective_blend_func(s))
-                    .unwrap_or(0);
-            }
-
-            let (tex_bound, candidate_diffuse_is_opaque) = if let (Some(gpu_data), Some(w3d_shader)) = (self.member_data.get(member_key), w3d_shader) {
-                let layers = Self::find_texture_layers(&w3d_shader.texture_layers, gpu_data, w3d_shader.shader_type);
-                (Self::bind_texture_layers(gl, shader, &layers), layers.diffuse_is_opaque)
-            } else {
-                (false, false)
-            };
-
-            if tex_bound {
-                if let Some(m) = mat {
-                    self.set_material_uniforms(gl, shader, m);
-                }
-                // IFX default: white diffuse for textured models unless useDiffuseWithTexture
-                let use_diffuse = w3d_shader.map(|s| s.use_diffuse_with_texture).unwrap_or(false);
-                if !use_diffuse {
-                    gl.uniform4f(shader.u_diffuse_color.as_ref(), 1.0, 1.0, 1.0, 1.0);
-                }
-                let first_bf = w3d_shader.map(Self::effective_blend_func).unwrap_or(0);
-                let opacity = mat.map(|m| m.opacity).unwrap_or(1.0);
-                Self::apply_blend_mode(gl, shader, opacity, candidate_diffuse_is_opaque, first_bf, force_blend);
-                return true;
-            }
-        }
-
-        // No textured binding found — use best material.  Apply Director's
-        // default checker only for newModelResource primitives (box/sphere/etc).
-        let is_primitive = res_info.primitive_type.is_some();
-        if let Some(mat) = best_material {
+        if let Some(mat) = resolved.material {
             self.set_material_uniforms(gl, shader, mat);
-            if is_primitive {
+        } else if resolved.overridden {
+            gl.uniform4f(shader.u_diffuse_color.as_ref(), 0.8, 0.8, 0.8, 1.0);
+            gl.uniform4f(shader.u_ambient_color.as_ref(), 0.2, 0.2, 0.2, 1.0);
+            gl.uniform4f(shader.u_specular_color.as_ref(), 0.0, 0.0, 0.0, 1.0);
+            gl.uniform4f(shader.u_emissive_color.as_ref(), 0.0, 0.0, 0.0, 1.0);
+            gl.uniform1f(shader.u_shininess.as_ref(), 0.0);
+            gl.uniform1f(shader.u_opacity.as_ref(), 1.0);
+        }
+        let mut tex_bound = false;
+        let mut diffuse_is_opaque = false;
+        if let (Some(gpu), Some(w3d_shader)) = (gpu_data, resolved.shader) {
+            let layers = Self::find_texture_layers(&w3d_shader.texture_layers, gpu, w3d_shader.shader_type);
+            diffuse_is_opaque = layers.diffuse_is_opaque;
+            tex_bound = Self::bind_texture_layers(gl, shader, &layers);
+        }
+        if !tex_bound {
+            if res_info.is_some_and(|r| r.primitive_type.is_some()) {
                 if let Some(tex) = &self.default_checker_texture {
                     gl.active_texture(WebGl2RenderingContext::TEXTURE0);
                     gl.bind_texture(WebGl2RenderingContext::TEXTURE_2D, Some(tex));
                     gl.uniform1i(shader.u_has_texture.as_ref(), 1);
                     gl.uniform1i(shader.u_diffuse_tex.as_ref(), 0);
-                    gl.uniform4f(shader.u_diffuse_color.as_ref(), 1.0, 1.0, 1.0, 1.0);
+                    if !resolved.overridden {
+                        gl.uniform4f(shader.u_diffuse_color.as_ref(), 1.0, 1.0, 1.0, 1.0);
+                    }
+                    tex_bound = true;
                 }
-            } else {
+            }
+            if !tex_bound {
                 gl.uniform1i(shader.u_has_texture.as_ref(), 0);
             }
-            Self::apply_blend_mode(gl, shader, mat.opacity, false, best_blend_func, force_blend);
-            return true;
         }
-
-        false
+        if resolved.diffuse.is_some() && tex_bound
+            && !resolved.shader.is_some_and(|s| s.use_diffuse_with_texture)
+        {
+            gl.uniform4f(shader.u_diffuse_color.as_ref(), 1.0, 1.0, 1.0, 1.0);
+        }
+        let opacity = resolved.material.map_or(1.0, |mat| mat.opacity);
+        Self::apply_blend_mode(gl, shader, opacity, diffuse_is_opaque, resolved.blend_func, force_blend);
+        true
     }
 
     fn set_material_uniforms(&self, gl: &WebGl2RenderingContext, shader: &Shader3d, mat: &W3dMaterial) {
@@ -6190,6 +5839,181 @@ mod tests {
             blend_func,
             ..Default::default()
         }
+    }
+
+    fn mesh_scene() -> (W3dScene, W3dNode) {
+        let mut scene = W3dScene::default();
+        let node = W3dNode {
+            name: Symbol::from_str("body"),
+            model_resource_name: Symbol::from_str("body-resource"),
+            node_type: W3dNodeType::Model,
+            ..Default::default()
+        };
+        scene.model_resources.insert(node.model_resource_name, ModelResourceInfo {
+            shader_bindings: vec![ModelShaderBinding {
+                name: Symbol::from_str("surface"),
+                mesh_bindings: vec![Symbol::from_str("solid"), Symbol::from_str("glass")],
+            }],
+            ..Default::default()
+        });
+        for (name, texture) in [("solid", "paint"), ("glass", "window")] {
+            scene.shaders.push(W3dShader {
+                name: Symbol::from_str(name),
+                material_name: Symbol::from_str(name),
+                texture_layers: vec![layer(texture, 0)],
+                ..Default::default()
+            });
+            scene.materials.push(W3dMaterial {
+                name: Symbol::from_str(name),
+                ..Default::default()
+            });
+        }
+        (scene, node)
+    }
+
+    fn pass(scene: &W3dScene, node: &W3dNode, idx: usize, rs: Option<&crate::player::cast_member::Shockwave3dRuntimeState>, loaded: &[&str], alpha: &[&str], soft: &[&str]) -> MeshDrawPass {
+        let alpha: HashSet<Symbol> = alpha.iter().map(|n| Symbol::from_str(n)).collect();
+        let soft: HashSet<Symbol> = soft.iter().map(|n| Symbol::from_str(n)).collect();
+        Scene3dRenderer::mesh_draw_pass(scene, node, idx, rs, |name| loaded.iter().any(|n| *name == Symbol::from_str(n)), &alpha, &soft)
+    }
+
+    #[test]
+    fn mixed_meshes_keep_independent_depth_passes() {
+        let (scene, node) = mesh_scene();
+        assert_eq!(pass(&scene, &node, 0, None, &["paint", "window"], &["window"], &["window"]), MeshDrawPass::Opaque);
+        assert_eq!(pass(&scene, &node, 1, None, &["paint", "window"], &["window"], &["window"]), MeshDrawPass::Transparent);
+    }
+
+    #[test]
+    fn winning_candidate_ignores_placeholder_and_detail_alpha() {
+        let (mut scene, node) = mesh_scene();
+        scene.model_resources.get_mut(&node.model_resource_name).unwrap().shader_bindings.insert(0, ModelShaderBinding {
+            name: Symbol::from_str("default"),
+            mesh_bindings: vec![Symbol::from_str("DefaultShader"), Symbol::from_str("DefaultShader")],
+        });
+        scene.shaders.push(W3dShader {
+            name: Symbol::from_str("DefaultShader"),
+            texture_layers: vec![layer("cutout", 0)],
+            ..Default::default()
+        });
+        scene.shaders[0].texture_layers.push(layer("detail", 1));
+        assert_eq!(pass(&scene, &node, 0, None, &["paint", "cutout", "detail"], &["cutout", "detail"], &["detail"]), MeshDrawPass::Opaque);
+        assert_eq!(pass(&scene, &node, 0, None, &["cutout"], &["cutout"], &[]), MeshDrawPass::Cutout);
+    }
+
+    #[test]
+    fn indexed_override_does_not_spill_to_other_meshes() {
+        let (mut scene, node) = mesh_scene();
+        scene.shaders.push(W3dShader {
+            name: Symbol::from_str("fade"),
+            material_name: Symbol::from_str("fade"),
+            ..Default::default()
+        });
+        scene.materials.push(W3dMaterial {
+            name: Symbol::from_str("fade"), opacity: 0.4, ..Default::default()
+        });
+        let mut rs = crate::player::cast_member::Shockwave3dRuntimeState::default();
+        rs.node_shaders.entry(node.name).or_default().insert(1, Symbol::from_str("fade"));
+        rs.node_shaders_indexed.insert(node.name);
+        assert_eq!(pass(&scene, &node, 0, Some(&rs), &["paint", "window"], &[], &[]), MeshDrawPass::Opaque);
+        assert_eq!(pass(&scene, &node, 1, Some(&rs), &["paint", "window"], &[], &[]), MeshDrawPass::Transparent);
+    }
+
+    #[test]
+    fn indexed_reflection_shader_resolution_stays_per_mesh() {
+        let (mut scene, node) = mesh_scene();
+        scene.shaders.push(W3dShader {
+            name: Symbol::from_str("reflect"),
+            texture_layers: vec![layer("chrome", 0)],
+            ..Default::default()
+        });
+        let mut rs = crate::player::cast_member::Shockwave3dRuntimeState::default();
+        rs.node_shaders.entry(node.name).or_default().insert(1, Symbol::from_str("reflect"));
+        rs.node_shaders_indexed.insert(node.name);
+        let res = scene.model_resources.get(&node.model_resource_name);
+        let loaded = |name: &Symbol| *name == Symbol::from_str("paint") || *name == Symbol::from_str("chrome");
+        let body = Scene3dRenderer::resolve_mesh_material(&scene, &node, res, 0, Some(&rs), &loaded).unwrap();
+        let mirror = Scene3dRenderer::resolve_mesh_material(&scene, &node, res, 1, Some(&rs), &loaded).unwrap();
+        assert_eq!(body.shader.unwrap().name, Symbol::from_str("solid"));
+        assert_eq!(mirror.shader.unwrap().name, Symbol::from_str("reflect"));
+    }
+
+    #[test]
+    fn untextured_best_material_is_selected_per_mesh() {
+        let (mut scene, node) = mesh_scene();
+        scene.materials[0].opacity = 0.4;
+        assert_eq!(pass(&scene, &node, 0, None, &[], &[], &[]), MeshDrawPass::Transparent);
+        assert_eq!(pass(&scene, &node, 1, None, &[], &[], &[]), MeshDrawPass::Opaque);
+    }
+
+    #[test]
+    fn indexed_render_style_uses_only_winning_shader() {
+        let (mut scene, node) = mesh_scene();
+        scene.shaders.push(W3dShader {
+            name: Symbol::from_str("wire"),
+            ..Default::default()
+        });
+        let mut rs = crate::player::cast_member::Shockwave3dRuntimeState::default();
+        rs.node_shaders.entry(node.name).or_default().insert(1, Symbol::from_str("wire"));
+        rs.node_shaders_indexed.insert(node.name);
+        rs.shader_render_style.insert(Symbol::from_str("wire"), 1);
+        let loaded = |name: &Symbol| *name == Symbol::from_str("paint");
+        assert_eq!(Scene3dRenderer::mesh_render_style(&scene, &node, 0, Some(&rs), &loaded), 0);
+        assert_eq!(Scene3dRenderer::mesh_render_style(&scene, &node, 1, Some(&rs), &loaded), 1);
+    }
+
+    #[test]
+    fn cutout_and_material_fade_use_different_passes() {
+        let (mut scene, node) = mesh_scene();
+        scene.shaders[1].texture_layers = vec![layer("cutout", 0)];
+        assert_eq!(pass(&scene, &node, 1, None, &["cutout"], &["cutout"], &[]), MeshDrawPass::Cutout);
+        scene.materials[1].opacity = 0.5;
+        assert_eq!(pass(&scene, &node, 1, None, &["cutout"], &["cutout"], &[]), MeshDrawPass::Transparent);
+        scene.materials[1].opacity = 0.9995;
+        assert_eq!(pass(&scene, &node, 1, None, &["cutout"], &["cutout"], &[]), MeshDrawPass::Transparent);
+        scene.shaders[1].texture_layers = vec![layer("opaque", 0)];
+        assert_eq!(pass(&scene, &node, 1, None, &["opaque"], &[], &[]), MeshDrawPass::Opaque);
+    }
+
+    #[test]
+    fn duplicate_additive_effect_blends_but_different_overlay_does_not() {
+        let (mut scene, node) = mesh_scene();
+        scene.shaders[1].texture_layers = vec![layer("flash", 3), layer("flash", 1)];
+        scene.materials[1].opacity = 0.0;
+        assert_eq!(pass(&scene, &node, 1, None, &["flash"], &[], &[]), MeshDrawPass::Transparent);
+        scene.shaders[1].texture_layers = vec![layer("flash", 3), layer("other", 1)];
+        assert_eq!(pass(&scene, &node, 1, None, &["flash", "other"], &[], &[]), MeshDrawPass::Opaque);
+    }
+
+    #[test]
+    fn reflection_and_normal_map_alpha_are_not_surface_coverage() {
+        let (mut scene, node) = mesh_scene();
+        let mut reflection = layer("reflection", 1);
+        reflection.tex_mode = 4;
+        scene.shaders[0].texture_layers.push(reflection);
+        assert_eq!(pass(&scene, &node, 0, None, &["paint", "reflection"], &["reflection"], &["reflection"]), MeshDrawPass::Opaque);
+        scene.shaders[1].shader_type = W3dShaderType::NormalMap;
+        scene.shaders[1].texture_layers = vec![layer("normal", 0), layer("diffuse", 0), layer("spec", 0)];
+        assert_eq!(pass(&scene, &node, 1, None, &["normal", "diffuse", "spec"], &["normal", "spec"], &["normal"]), MeshDrawPass::Opaque);
+    }
+
+    #[test]
+    fn untextured_node_material_fallback_fades() {
+        let (mut scene, mut node) = mesh_scene();
+        scene.model_resources.clear();
+        node.shader_name = Symbol::from_str("glass");
+        scene.shaders[1].texture_layers.clear();
+        scene.materials[1].opacity = 0.3;
+        assert_eq!(pass(&scene, &node, 0, None, &[], &[], &[]), MeshDrawPass::Transparent);
+    }
+
+    #[test]
+    fn transparent_hint_does_not_override_opaque_diffuse() {
+        let (scene, node) = mesh_scene();
+        let mut rs = crate::player::cast_member::Shockwave3dRuntimeState::default();
+        rs.transparent_shaders.insert(Symbol::from_str("solid"));
+        assert_eq!(pass(&scene, &node, 0, Some(&rs), &["paint"], &[], &[]), MeshDrawPass::Opaque);
+        assert_eq!(pass(&scene, &node, 0, Some(&rs), &[], &[], &[]), MeshDrawPass::Transparent);
     }
 
     #[test]
