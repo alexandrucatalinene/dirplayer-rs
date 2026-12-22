@@ -129,6 +129,7 @@ fn a_blocked_destination_is_checked_and_original_support_survives() {
                 aabb_min: [0.; 3],
                 aabb_max: [0.; 3],
                 body_index: None,
+                 lifetime_body_index: None,
             };
             mesh.compute_aabb();
             state.collision_meshes.push(mesh);
