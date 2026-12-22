@@ -9,6 +9,16 @@ use crate::{
 
 pub struct HavokObjectDatumHandlers {}
 
+// Scripted relocation invalidates the support plane at the old pose.
+// Normal integration still retains resting contacts for stable sliding.
+fn relocate(rb: &mut crate::player::cast_member::HavokRigidBody, position: [f64; 3]) {
+    rb.position = position;
+    rb.resting_normal = None;
+    rb.active = true;
+    rb.sleep_countdown = 0.5;
+    rb.lingo_disturbed = true;
+}
+
 impl HavokObjectDatumHandlers {
     pub fn get_prop(obj_ref: &DatumRef, prop_name: &str) -> Result<DatumRef, ScriptError> {
         reserve_player_mut(|player| {
@@ -204,6 +214,10 @@ impl HavokObjectDatumHandlers {
                     rb.rotation_angle = angle;
                     // Update internal quaternion from axis-angle degrees
                     rb.orientation = crate::player::handlers::datum_handlers::cast_member::havok_physics::quat_from_axis_angle_degrees(axis, angle);
+                    rb.resting_normal = None;
+                    rb.active = true;
+                    rb.sleep_countdown = 0.5;
+                    rb.lingo_disturbed = true;
                 }
             }
             return Ok(());
@@ -250,12 +264,16 @@ impl HavokObjectDatumHandlers {
                 .ok_or_else(|| ScriptError::new(format!("Rigid body '{}' not found", rb_name)))?;
 
             match prop {
-                "position" => { if let Datum::Vector(v) = &value { rb.position = *v; needs_w3d_sync = true; } else { return Err(ScriptError::new("Expected vector".to_string())); } }
+                "position" => { if let Datum::Vector(v) = &value { relocate(rb, *v); needs_w3d_sync = true; } else { return Err(ScriptError::new("Expected vector".to_string())); } }
                 "rotation" => {
                     if let Some((axis, angle)) = rotation_data {
                         rb.rotation_axis = axis;
                         rb.rotation_angle = angle;
                         rb.orientation = crate::player::handlers::datum_handlers::cast_member::havok_physics::quat_from_axis_angle_degrees(axis, angle);
+                        rb.resting_normal = None;
+                        rb.active = true;
+                        rb.sleep_countdown = 0.5;
+                        rb.lingo_disturbed = true;
                         needs_w3d_sync = true;
                     }
                 }
@@ -587,7 +605,7 @@ impl HavokObjectDatumHandlers {
                         return Ok(player.alloc_datum(Datum::Int(0)));
                     }
                     let rb = &mut havok.state.rigid_bodies[idx];
-                    rb.position = pos;
+                    relocate(rb, pos);
                     if let Some((axis, angle)) = rotation {
                         rb.rotation_axis = axis;
                         rb.rotation_angle = angle;
@@ -619,7 +637,7 @@ impl HavokObjectDatumHandlers {
                         (rb.received_force, rb.inertia_half_extents)
                     };
                     if received_force {
-                        havok.state.rigid_bodies[idx].position = pos;
+                        relocate(&mut havok.state.rigid_bodies[idx], pos);
                     } else {
                         // Stacking spawn: real Havok interpolatingMoveTo moves the body
                         // toward the target but collisions STOP it, so a new cube lands
@@ -672,7 +690,7 @@ impl HavokObjectDatumHandlers {
                             top_xy
                         };
                         let rb = &mut havok.state.rigid_bodies[idx];
-                        rb.position = [place_xy[0], place_xy[1], baseline + half[2] + 1.0];
+                        relocate(rb, [place_xy[0], place_xy[1], baseline + half[2] + 1.0]);
                         rb.driven = false;
                         rb.active = true;
                     }
@@ -691,7 +709,7 @@ impl HavokObjectDatumHandlers {
                 if let Some(rb) = havok.state.rigid_bodies.iter_mut()
                     .find(|r| r.name == rb_name)
                 {
-                    rb.position = pos;
+                    relocate(rb, pos);
                 }
                 Ok(DatumRef::Void)
             }
