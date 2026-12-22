@@ -23,6 +23,7 @@ pub mod datum_operations;
 pub mod datum_ref;
 pub mod debug;
 pub mod eval;
+pub(crate) mod flash_media;
 pub mod events;
 pub mod font;
 pub mod geometry;
@@ -691,6 +692,10 @@ pub struct DirPlayer {
     /// been loaded". SPR documents it for curator diagnostics
     /// (`--doBefore "alert('I am a jelly donut!')"`). Also consumed on use.
     pub startup_do_before: Option<String>,
+    /// DirPlayer extension `--doAfter`: Lingo evaluated once after the
+    /// launched movie's `startMovie`, before its first `enterFrame`. Useful
+    /// for capability initialization that the movie's startup resets.
+    pub startup_do_after: Option<String>,
     /// The projector's `--go`: a frame to jump to once the movie has started,
     /// e.g. `--go 2` to skip a title frame. Applied after the init sequence,
     /// so the movie's own `prepareMovie` / `startMovie` have run first.
@@ -902,6 +907,7 @@ impl DirPlayer {
             movie_path_label: None,
             startup_do: None,
             startup_do_before: None,
+            startup_do_after: None,
             startup_go: None,
             env_overrides: EnvOverrides::default(),
             console: console::ConsoleBuffer::new(),
@@ -1033,6 +1039,7 @@ impl DirPlayer {
                                 h,
                                 paused_at_start,
                                 asserted_frame,
+                                &crate::player::flash_media::embedded_base(self, member_ref),
                             );
                             self.flash_sprite_loaded.insert(dispatch_key);
                         }
@@ -5622,6 +5629,9 @@ async fn run_movie_init_sequence() {
     crate::player::gif::install_pending();
     // The projector's `--do` argument, evaluated before the movie's own code
     // gets a turn. See `DirPlayer::startup_do`.
+    // Bind the post-start command to this initialization. An aborted start
+    // must not leave it pending for a later movie or restart.
+    let after_start = reserve_player_mut(|player| player.startup_do_after.take());
     run_startup_do().await;
 
     // prepareMovie
@@ -5875,6 +5885,9 @@ async fn run_movie_init_sequence() {
     }
 
     player_wait_available().await;
+
+    // Let the host initialize state that startMovie resets.
+    eval_startup_payload(after_start, "--doAfter").await;
 
     // enterFrame
     reserve_player_mut(|player| {

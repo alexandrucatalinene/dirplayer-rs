@@ -21,6 +21,10 @@ use crate::{
     console_warn, director::chunks::w3d::types::*, player::symbols::{builtin::BuiltInSymbol, symbol::Symbol}
 };
 
+#[cfg(test)]
+#[path = "default_texture_tests.rs"]
+mod default_texture_tests;
+
 /// GPU state for a single Shockwave3D member
 struct MemberGpuData {
     /// Mesh buffers keyed by resource name (matches ModelNode.model_resource_name)
@@ -261,7 +265,39 @@ const CHECKER_PIXELS: [u8; 16] = [
     204, 102, 102, 255,   255, 255, 255, 255,  // row 1: pink-red, white
 ];
 
+fn default_checker_transform(primitive: &str) -> [f32; 16] {
+    let mut transform = IDENTITY_4X4;
+    if primitive == "box" {
+        transform[5] = -1.0;
+        transform[13] = 1.0;
+    }
+    transform
+}
+
 impl Scene3dRenderer {
+    fn bind_default_checker(
+        &self,
+        gl: &WebGl2RenderingContext,
+        shader: &Shader3d,
+        primitive: &str,
+    ) -> bool {
+        let Some(tex) = &self.default_checker_texture else {
+            gl.uniform1i(shader.u_has_texture.as_ref(), 0);
+            return false;
+        };
+        gl.active_texture(WebGl2RenderingContext::TEXTURE0);
+        gl.bind_texture(WebGl2RenderingContext::TEXTURE_2D, Some(tex));
+        gl.uniform1i(shader.u_has_texture.as_ref(), 1);
+        gl.uniform1i(shader.u_diffuse_tex.as_ref(), 0);
+        gl.uniform1i(shader.u_uv_proj_mode.as_ref(), 0);
+        gl.uniform_matrix4fv_with_f32_array(
+            shader.u_tex_transform.as_ref(),
+            false,
+            &default_checker_transform(primitive),
+        );
+        true
+    }
+
     /// Create the default checker texture if it doesn't exist yet.
     fn ensure_checker_texture(&mut self, gl: &WebGl2RenderingContext) {
         if self.default_checker_texture.is_some() { return; }
@@ -4564,16 +4600,10 @@ void main() {
             tex_bound = Self::bind_texture_layers(gl, shader, &layers);
         }
         if !tex_bound {
-            if res_info.is_some_and(|r| r.primitive_type.is_some()) {
-                if let Some(tex) = &self.default_checker_texture {
-                    gl.active_texture(WebGl2RenderingContext::TEXTURE0);
-                    gl.bind_texture(WebGl2RenderingContext::TEXTURE_2D, Some(tex));
-                    gl.uniform1i(shader.u_has_texture.as_ref(), 1);
-                    gl.uniform1i(shader.u_diffuse_tex.as_ref(), 0);
-                    if !resolved.overridden {
-                        gl.uniform4f(shader.u_diffuse_color.as_ref(), 1.0, 1.0, 1.0, 1.0);
-                    }
-                    tex_bound = true;
+            if let Some(primitive) = res_info.and_then(|r| r.primitive_type.as_deref()) {
+                tex_bound = self.bind_default_checker(gl, shader, primitive);
+                if tex_bound && !resolved.overridden {
+                    gl.uniform4f(shader.u_diffuse_color.as_ref(), 1.0, 1.0, 1.0, 1.0);
                 }
             }
             if !tex_bound {

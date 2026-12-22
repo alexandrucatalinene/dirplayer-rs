@@ -2228,40 +2228,12 @@ impl Shockwave3dMemberHandlers {
                                                     (p, n, uv, f)
                                                 },
                                                 "box" => {
-                                                    // Unit cube centered at origin
-                                                    let p = vec![
-                                                        // Front face
-                                                        [-0.5, -0.5,  0.5_f32], [ 0.5, -0.5,  0.5], [ 0.5,  0.5,  0.5], [-0.5,  0.5,  0.5],
-                                                        // Back face
-                                                        [ 0.5, -0.5, -0.5], [-0.5, -0.5, -0.5], [-0.5,  0.5, -0.5], [ 0.5,  0.5, -0.5],
-                                                        // Top face
-                                                        [-0.5,  0.5,  0.5], [ 0.5,  0.5,  0.5], [ 0.5,  0.5, -0.5], [-0.5,  0.5, -0.5],
-                                                        // Bottom face
-                                                        [-0.5, -0.5, -0.5], [ 0.5, -0.5, -0.5], [ 0.5, -0.5,  0.5], [-0.5, -0.5,  0.5],
-                                                        // Right face
-                                                        [ 0.5, -0.5,  0.5], [ 0.5, -0.5, -0.5], [ 0.5,  0.5, -0.5], [ 0.5,  0.5,  0.5],
-                                                        // Left face
-                                                        [-0.5, -0.5, -0.5], [-0.5, -0.5,  0.5], [-0.5,  0.5,  0.5], [-0.5,  0.5, -0.5],
-                                                    ];
-                                                    let n = vec![
-                                                        [0.0, 0.0, 1.0_f32], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0],
-                                                        [0.0, 0.0, -1.0], [0.0, 0.0, -1.0], [0.0, 0.0, -1.0], [0.0, 0.0, -1.0],
-                                                        [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0],
-                                                        [0.0, -1.0, 0.0], [0.0, -1.0, 0.0], [0.0, -1.0, 0.0], [0.0, -1.0, 0.0],
-                                                        [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0],
-                                                        [-1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [-1.0, 0.0, 0.0],
-                                                    ];
-                                                    // Pre-centered, like the #box rebuild in shockwave3d_object.rs:
-                                                    // the vertex shader maps a stored (u, v) to (u+0.5, 0.5-v).
-                                                    let face_uv = vec![[-0.5, -0.5_f32], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
-                                                    let mut uv_all = Vec::with_capacity(24);
-                                                    for _ in 0..6 { uv_all.extend_from_slice(&face_uv); }
-                                                    let uv = vec![uv_all];
-                                                    let f = vec![
-                                                        [0u32,1,2],[0,2,3], [4,5,6],[4,6,7], [8,9,10],[8,10,11],
-                                                        [12,13,14],[12,14,15], [16,17,18],[16,18,19], [20,21,22],[20,22,23],
-                                                    ];
-                                                    (p, n, uv, f)
+                                                    meshes.extend(ClodDecodedMesh::new_box(
+                                                        obj_sym, 50.0, 50.0, 50.0,
+                                                        &Default::default(),
+                                                        &new_res_facing,
+                                                    ));
+                                                    (vec![], vec![], vec![vec![]], vec![])
                                                 },
                                                 "sphere" => {
                                                     // UV sphere matching Director's default tessellation
@@ -2381,15 +2353,21 @@ impl Shockwave3dMemberHandlers {
                                             let num_meshes = meshes.len().max(1);
                                             scene.model_resources.insert(obj_sym, ModelResourceInfo {
                                                 name: obj_sym,
-                                                mesh_infos: vec![mesh_info],
+                                                mesh_infos: if new_res_type != "box" { vec![mesh_info] } else {
+                                                    meshes.iter().map(|mesh| ClodMeshInfo {
+                                                        num_vertices: mesh.positions.len() as u32,
+                                                        num_faces: mesh.faces.len() as u32,
+                                                        ..Default::default()
+                                                    }).collect()
+                                                },
                                                 shader_bindings: vec![ModelShaderBinding {
                                                     name: shader_name,
                                                     mesh_bindings: vec![Symbol::empty(); num_meshes],
                                                 }],
                                                 primitive_type: prim_type,
-                                                primitive_width: 1.0,
-                                                primitive_length: 1.0,
-                                                primitive_height: 1.0,
+                                                primitive_width: if new_res_type == "box" { 50.0 } else { 1.0 },
+                                                primitive_length: if new_res_type == "box" { 50.0 } else { 1.0 },
+                                                primitive_height: if new_res_type == "box" { 50.0 } else { 1.0 },
                                                 primitive_radius: 1.0,
                                                 primitive_top_radius: 1.0,
                                                 primitive_resolution: 0, // 0 → default tessellation
@@ -2585,6 +2563,7 @@ impl Shockwave3dMemberHandlers {
                                         crate::js_api::JsApi::dispatch_flash_member_loaded(
                                             synthetic as i32, src_ref.cast_lib, src_ref.cast_member,
                                             &swf, fw, fh, true, -1,
+                                            &crate::player::flash_media::embedded_base(player, &src_ref),
                                         );
                                         log(&format!(
                                             "[W3D] newTexture(\"{}\"): Flash member {}:{} -> off-screen Ruffle (sprite {}, {}x{})",
