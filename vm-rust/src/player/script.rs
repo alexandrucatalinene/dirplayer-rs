@@ -602,6 +602,17 @@ pub async fn player_set_obj_prop(
             });
             crate::player::handlers::datum_handlers::flash_object::FlashObjectDatumHandlers::set_prop(obj_ref, prop_name, &value_datum)
         }
+        // Forward material assignments on a model's single-element
+        // shaderList. Keep arbitrary lists and ambiguous
+        // multi-material assignments on the normal error path.
+        Datum::List(_, ref items, _) if items.len() == 1 && reserve_player_ref(|player| {
+            matches!(player.get_datum(&items[0]), Datum::Shockwave3dObjectRef(shader)
+                if shader.object_type == BuiltInSymbol::Shader)
+        }) => {
+            crate::player::handlers::datum_handlers::shockwave3d_object::Shockwave3dObjectDatumHandlers::set_prop(
+                &items[0], prop_name.as_str(), &value_clone,
+            )
+        }
         Datum::Shockwave3dObjectRef(_) => {
             let value_datum = reserve_player_ref(|player| {
                 player.get_datum(value_ref).clone()

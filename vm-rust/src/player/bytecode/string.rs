@@ -30,6 +30,16 @@ impl From<u8> for PutType {
     }
 }
 
+// Lingo can build a statement with "put aList after text" and pass it
+// to do(). Only the inserted value needs list notation. Keep scalar
+// coercions and the destination's string checks unchanged.
+fn put_text(value: &Datum, player: &DirPlayer) -> Result<String, ScriptError> {
+    match value {
+        Datum::List(..) | Datum::PropList(..) => Ok(datum_to_string_for_concat(value, player)),
+        _ => value.string_value(),
+    }
+}
+
 pub struct StringBytecodeHandler {}
 
 impl StringBytecodeHandler {
@@ -195,7 +205,7 @@ impl StringBytecodeHandler {
                     let value = player.get_datum(&value_ref);
 
                     let mut new_string = String::new();
-                    new_string.push_str(value.string_value()?.as_str());
+                    new_string.push_str(&put_text(value, player)?);
                     new_string.push_str(curr_string.as_str());
                     let new_string = player.alloc_datum(Datum::String(new_string));
                     // Already built the complete string, use Into to replace.
@@ -223,7 +233,7 @@ impl StringBytecodeHandler {
 
                     let mut new_string = String::new();
                     new_string.push_str(curr_string.as_str());
-                    new_string.push_str(value.string_value()?.as_str());
+                    new_string.push_str(&put_text(value, player)?);
                     let new_string = player.alloc_datum(Datum::String(new_string));
                     // Already built the complete string, use Into to replace.
                     player_set_context_var(
@@ -635,5 +645,26 @@ impl StringBytecodeHandler {
             
             Ok(HandlerExecutionResult::Advance)
         })
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod put_text_tests {
+    use super::*;
+    use crate::{director::lingo::datum::DatumType, player::symbols::symbol_table::init_symbol_table};
+
+    #[test]
+    fn list_insertion_preserves_lingo_syntax_and_scalar_coercion() {
+        init_symbol_table();
+        let (tx, _rx) = async_std::channel::unbounded();
+        let mut player = DirPlayer::new(tx);
+        let number = player.alloc_datum(Datum::Int(3));
+        let text = player.alloc_datum(Datum::String("red".into()));
+        let list = Datum::List(DatumType::List, [number, text].into(), false);
+        assert_eq!(put_text(&list, &player).unwrap(), r#"[3, "red"]"#);
+        assert_eq!(put_text(&Datum::PropList(Default::default(), false), &player).unwrap(), "[:]");
+        assert_eq!(put_text(&Datum::Void, &player).unwrap(), "VOID");
+        assert_eq!(put_text(&Datum::String("red".into()), &player).unwrap(), "red");
+        assert!(list.string_value().is_err());
     }
 }
