@@ -3715,7 +3715,7 @@ impl Renderer for PlayerCanvasRenderer {
 
 thread_local! {
     pub static RENDERER_LOCK: RefCell<Option<DynamicRenderer>> = RefCell::new(None);
-    pub static LAST_DRAW_MS: Cell<i64> = Cell::new(0);
+    static SYNC_DRAWS: RefCell<SyncDraws> = RefCell::new(SyncDraws::default());
     /// Whether the persistent draw loop has already been spawned. The loop
     /// itself picks up whatever renderer is currently in RENDERER_LOCK on
     /// each rAF, so we only need one loop across the whole WASM lifetime —
@@ -3746,12 +3746,40 @@ fn should_skip_stage_draw() -> bool {
     WEBGL_CONTEXT_LOST.with(|c| c.get()) || document_is_hidden()
 }
 
-pub fn mark_frame_drawn() {
-    LAST_DRAW_MS.with(|ts| ts.set(chrono::Utc::now().timestamp_millis()));
+// Synchronous draws share a clock with performance.now(). The automatic
+// loop has its own deadlines and must never throttle an explicit updateStage.
+fn stage_fps(tempo: u32) -> u32 {
+    tempo.clamp(24, 240)
 }
 
-fn was_frame_drawn_recently(interval_ms: i64) -> bool {
-    LAST_DRAW_MS.with(|ts| chrono::Utc::now().timestamp_millis() - ts.get() < interval_ms)
+#[derive(Default)]
+struct SyncDraws {
+    last_ms: Option<f64>,
+    pacer: StagePacer,
+}
+
+impl SyncDraws {
+    fn begin(&mut self, now: f64, fps: u32, forced: bool) -> bool {
+        if forced {
+            // Held input always presents at frame end. Pace subsequent
+            // updateStage calls from that draw, even across a tempo change.
+            self.pacer = StagePacer::default();
+        } else if overlaps_sync_draw(now, self.last_ms, fps) {
+            // Do not catch up with back-to-back draws after a late call.
+            return false;
+        }
+        if !self.pacer.advance(now, fps, false) {
+            return false;
+        }
+        self.last_ms = Some(now);
+        true
+    }
+}
+
+fn overlaps_sync_draw(now: f64, last: Option<f64>, fps: u32) -> bool {
+    // Coalesce only the nearer half of a period. Skipping a scheduled draw
+    // 32 ms after a sync draw at 30 fps would leave a ~65 ms gap.
+    last.is_some_and(|t| now - t < 500.0 / f64::from(fps))
 }
 
 #[allow(dead_code)]
@@ -3786,7 +3814,7 @@ pub fn draw_frame_immediate() {
         return;
     }
     let (tempo, dirty) = reserve_player_ref(|player| {
-        (player.current_frame_tempo as f64, player.stage_dirty)
+        (player.current_frame_tempo, player.stage_dirty)
     });
     if !dirty {
         return;
@@ -3794,22 +3822,7 @@ pub fn draw_frame_immediate() {
     if should_skip_stage_draw() {
         return;
     }
-    let interval = if tempo > 0.0 {
-        (60000.0 / tempo) as i64
-    } else {
-        1000 // Default to 1 second interval if tempo is invalid
-    };
-    if !was_frame_drawn_recently(interval) {
-        with_renderer_mut(|renderer_lock| {
-            if let Some(renderer) = renderer_lock {
-                reserve_player_mut(|player| {
-                    renderer.draw_frame(player);
-                    player.stage_dirty = false;
-                });
-            }
-            mark_frame_drawn();
-        });
-    }
+    draw_sync_stage(stage_fps(tempo), false);
 }
 
 /// Draw the stage at the end of a frame cycle whose input handlers held the
@@ -3822,14 +3835,22 @@ pub fn draw_frame_at_frame_end() {
     if should_skip_stage_draw() {
         return;
     }
+    let fps = reserve_player_ref(|player| stage_fps(player.current_frame_tempo));
+    draw_sync_stage(fps, true);
+}
+
+fn draw_sync_stage(fps: u32, forced: bool) {
     with_renderer_mut(|renderer_lock| {
         if let Some(renderer) = renderer_lock {
+            let now = crate::player::bench_now_ms();
+            if !SYNC_DRAWS.with_borrow_mut(|sync| sync.begin(now, fps, forced)) {
+                return;
+            }
             reserve_player_mut(|player| {
                 renderer.draw_frame(player);
                 player.stage_dirty = false;
             });
         }
-        mark_frame_drawn();
     });
 }
 
@@ -4259,7 +4280,131 @@ pub fn player_set_renderer_backend(backend: &str) -> Result<(), JsValue> {
     Ok(())
 }
 
-fn request_animation_frame(f: &Closure<dyn FnMut()>) {
+const SLOP_MS: f64 = 1.0;
+
+/// Schedule stage draws on the browser's monotonic animation timeline. Using
+/// the actual time of the last callback as the next period's origin loses a
+/// refresh whenever two nominally 60 Hz intervals span just under 33 ms.
+#[derive(Default)]
+struct StagePacer {
+    fps: u32,
+    next_ms: f64,
+}
+
+impl StagePacer {
+    fn due(&mut self, now_ms: f64, fps: u32) -> bool {
+        self.advance(now_ms, fps, true)
+    }
+
+    // Only browser refresh callbacks have a display clock to track.
+    // Busy scripts can request a draw every millisecond. Keep their
+    // deadlines fixed so accepting early calls cannot speed up the movie.
+    fn advance(&mut self, now_ms: f64, fps: u32, track_refresh: bool) -> bool {
+        // Allow for timestamp rounding at refresh boundaries.
+        let period = 1000.0 / f64::from(fps);
+        if fps != self.fps || now_ms >= self.next_ms + period {
+            // First callback, tempo change, or a missed frame (e.g. tab
+            // resumption). Draw once and discard any backlog.
+            self.fps = fps;
+            self.next_ms = now_ms + period;
+        } else if now_ms + SLOP_MS >= self.next_ms {
+            // Track small differences between the refresh and movie clocks.
+            // Otherwise rounding near a drifting deadline alternates between
+            // one and three refreshes for a 30 fps movie. Smooth only close
+            // matches, preserving fractional cadence (e.g. 24 fps at 60 Hz).
+            let error = now_ms - self.next_ms;
+            if track_refresh && error.abs() <= SLOP_MS {
+                let limit = period * 0.0015;
+                self.next_ms += (error / 8.0).clamp(-limit, limit);
+            }
+            self.next_ms += period;
+        } else {
+            return false;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod stage_pacer_tests {
+    use super::{overlaps_sync_draw, stage_fps, StagePacer, SyncDraws};
+
+    #[test]
+    fn explicit_draws_use_seconds_and_throttle_busy_loops() {
+        let mut sync = SyncDraws::default();
+        assert!(sync.begin(0.0, 30, false));
+        assert!(sync.begin(2.0, 30, true));
+        assert!(!sync.begin(33.0, 30, false));
+        assert!(sync.begin(35.0, 30, false));
+        for tempo in [0, 12, 24, 30, 60, 120, 240, 1000] {
+            let fps = stage_fps(tempo);
+            let mut sync = SyncDraws::default();
+            let draws = (0..10_000)
+                .filter(|ms| sync.begin(f64::from(*ms), fps, false))
+                .count();
+            assert!(draws.abs_diff(fps as usize * 10) <= 1, "{fps} fps: {draws}");
+        }
+    }
+
+    #[test]
+    fn sync_draws_only_suppress_nearby_presentations() {
+        let mut pacer = StagePacer::default();
+        assert!(pacer.due(0.0, 30));
+        assert!(pacer.due(33.0, 30));
+        assert!(!overlaps_sync_draw(33.0, None, 30));
+        assert!(!overlaps_sync_draw(33.0, Some(1.0), 30));
+        assert!(overlaps_sync_draw(33.0, Some(31.0), 30));
+        assert!(pacer.due(67.0, 30));
+        assert!(!overlaps_sync_draw(67.0, Some(31.0), 30));
+    }
+
+    #[test]
+    fn thirty_fps_uses_alternate_refreshes_despite_timestamp_rounding() {
+        let mut pacer = StagePacer::default();
+        for i in 0..600 {
+            let jitter = [0.35, 0.0, -0.35, 0.0][i % 4];
+            let now = i as f64 * (1000.0 / 60.0) + jitter;
+            assert_eq!(pacer.due(now, 30), i % 2 == 0, "refresh {i}");
+        }
+    }
+
+    #[test]
+    fn a_slight_refresh_clock_offset_does_not_cause_long_short_pairs() {
+        // Animation timestamps rounded to 0.1 ms drift across a fixed
+        // deadline when the display clock runs even slightly fast.
+        for hz in [59.94, 60.003, 60.06] {
+            let mut pacer = StagePacer::default();
+            for i in 0..3600 {
+                let now = (f64::from(i) * 10000.0 / hz).round() / 10.0;
+                assert_eq!(pacer.due(now, 30), i % 2 == 0, "{hz} Hz, refresh {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn fractional_periods_keep_the_movie_rate_up_to_the_refresh_ceiling() {
+        for fps in [24, 30, 35, 60, 120] {
+            let mut pacer = StagePacer::default();
+            let draws = (0..600)
+                .filter(|i| pacer.due(f64::from(*i) * (1000.0 / 60.0), fps))
+                .count();
+            assert_eq!(draws, fps.min(60) as usize * 10);
+        }
+    }
+
+    #[test]
+    fn a_long_pause_or_tempo_change_starts_a_new_period() {
+        let mut pacer = StagePacer::default();
+        assert!(pacer.due(0.0, 30));
+        assert!(pacer.due(259.0, 30));
+        assert!(!pacer.due(275.0, 30));
+        assert!(pacer.due(292.0, 30));
+        assert!(pacer.due(309.0, 60));
+        assert!(pacer.due(325.0, 60));
+    }
+}
+
+fn request_animation_frame(f: &Closure<dyn FnMut(f64)>) {
     web_sys::window()
         .unwrap()
         .request_animation_frame(f.as_ref().unchecked_ref())
@@ -4270,8 +4415,8 @@ async fn run_draw_loop() {
     let rc = Rc::new(RefCell::new(None));
     let rc_clone = rc.clone();
 
-    let mut last_frame_ms = 0;
-    let cb = Closure::<dyn FnMut()>::new(move || {
+    let mut pacer = StagePacer::default();
+    let cb = Closure::<dyn FnMut(f64)>::new(move |timestamp_ms| {
         // Player may be momentarily None while a test harness tears down the
         // old player before allocating the new one. Skip drawing instead of
         // panicking — the next rAF will pick it back up.
@@ -4302,16 +4447,16 @@ async fn run_draw_loop() {
         // requestAnimationFrame is the real ceiling: the browser will not call
         // us faster than the display refresh, so a movie asking for 100fps
         // simply draws on every rAF (~60 on a 60Hz panel) rather than 100. The
-        // clamp only guards against a nonsense tempo; `MIN` keeps the previous
-        // 24fps as a FLOOR so nothing redraws slower than it did before, which
+        // 24 fps floor keeps slow movies responsive to stage changes, which
         // matters for movies that change the stage without advancing a frame.
-        const MIN_DRAW_FPS: u32 = 24;
-        const MAX_DRAW_FPS: u32 = 240;
-        let draw_fps = player.current_frame_tempo.clamp(MIN_DRAW_FPS, MAX_DRAW_FPS);
+        let draw_fps = stage_fps(player.current_frame_tempo);
 
-        let frame_interval = 1000 / draw_fps as i64;
-        if chrono::Utc::now().timestamp_millis() - last_frame_ms >= frame_interval {
-            last_frame_ms = chrono::Utc::now().timestamp_millis();
+        if pacer.due(timestamp_ms, draw_fps) {
+            let recent_sync = overlaps_sync_draw(
+                crate::player::bench_now_ms(),
+                SYNC_DRAWS.with_borrow(|sync| sync.last_ms),
+                draw_fps,
+            );
             let skip_stage = should_skip_stage_draw();
             with_renderer_mut(|renderer_lock| {
                 if let Some(renderer) = renderer_lock {
@@ -4321,7 +4466,7 @@ async fn run_draw_loop() {
                     let held = player.draw_hold_since_ms.map_or(false, |since| {
                         player.is_playing && chrono::Utc::now().timestamp_millis() - since < 250
                     });
-                    if !skip_stage && !held && (player.is_playing || player.stage_dirty) && !was_frame_drawn_recently(frame_interval) {
+                    if !skip_stage && !held && (player.is_playing || player.stage_dirty) && !recent_sync {
                         renderer.draw_frame(&mut player);
                         player.stage_dirty = false;
                     }
