@@ -1818,6 +1818,14 @@ impl BuiltInHandlerManager {
             Some(BuiltInSymbol::Atan) => TypeHandlers::atan(args),
             Some(BuiltInSymbol::Sound) => TypeHandlers::sound(args),
             Some(BuiltInSymbol::Vector) => TypeHandlers::vector(args),
+            // Both angleBetween(a, b) and a.angleBetween(b) return degrees.
+            Some(BuiltInSymbol::AngleBetween) if args.len() == 2
+                && reserve_player_ref(|player| matches!(player.get_datum(&args[0]), Datum::Vector(_))) =>
+            {
+                crate::player::handlers::datum_handlers::vector::VectorDatumHandlers::call(
+                    &args[0], name, &args[1..],
+                )
+            }
             Some(BuiltInSymbol::Transform) => TypeHandlers::transform3d(args),
             Some(BuiltInSymbol::Color) => TypeHandlers::color(args),
             Some(BuiltInSymbol::Date) => TypeHandlers::date(args),
