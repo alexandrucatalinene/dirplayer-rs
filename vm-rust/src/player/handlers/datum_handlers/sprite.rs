@@ -127,6 +127,68 @@ extern "C" {
     fn is_flash_instance_ready(sprite_num: i32) -> Result<JsValue, JsValue>;
 }
 
+fn flash_cursor_from_hit(hit: i32) -> i32 {
+    match hit {
+        2 => 2,
+        3 => 4,
+        _ => 1,
+    }
+}
+
+pub(in crate::player::handlers) fn get_flash_property(
+    sprite_num: i32,
+    target: &str,
+    property: &DatumRef,
+) -> Result<DatumRef, ScriptError> {
+    let prop_num = reserve_player_ref(|player| match player.get_datum(property) {
+        Datum::Symbol(name) if *name == BuiltInSymbol::Cursor => Ok(None),
+        other => other.int_value().map(Some),
+    })?;
+    let Some(prop_num) = prop_num else {
+        let is_flash = reserve_player_ref(|player| {
+            player.movie.score.get_sprite(sprite_num as i16)
+                .and_then(|sprite| sprite.member.as_ref())
+                .and_then(|member| player.movie.cast_manager.find_member_by_ref(member))
+                .is_some_and(|member| matches!(&member.member_type, CastMemberType::Flash(_)))
+        });
+        if !is_flash {
+            return Ok(DatumRef::Void);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let hit = {
+            let (x, y) = reserve_player_ref(|player| {
+                let rect = get_sprite_rect_in_context(player, sprite_num as i16);
+                (player.mouse_loc.0 - rect.0 as i32, player.mouse_loc.1 - rect.1 as i32)
+            });
+            ruffle_hit_test(sprite_num, x as f64, y as f64)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let hit = 0;
+        return reserve_player_mut(|player| {
+            Ok(player.alloc_datum(Datum::Int(flash_cursor_from_hit(hit))))
+        });
+    };
+    match ruffle_get_flash_property(sprite_num, target, prop_num) {
+        Ok(value) => {
+            if let Some(value) = value.as_string() {
+                return reserve_player_mut(|player| Ok(player.alloc_datum(Datum::String(value))));
+            }
+        }
+        Err(e) => warn!("getFlashProperty error: {:?}", e),
+    }
+    Ok(DatumRef::Void)
+}
+
+#[cfg(test)]
+mod flash_property_tests {
+    use super::flash_cursor_from_hit;
+
+    #[test]
+    fn maps_flash_hit_classes_to_director_cursor_codes() {
+        assert_eq!([0, 1, 2, 3].map(flash_cursor_from_hit), [1, 1, 2, 4]);
+    }
+}
+
 /// Yield the frame loop until the sprite's Ruffle instance is ready (loaded +
 /// AS-initialized), so a Flash interop call reads/writes a live instance rather
 /// than returning null. Bounded (~10s) so a sprite that never gets a ready
@@ -1140,17 +1202,7 @@ impl SpriteDatumHandlers {
             "getflashproperty" => {
                 if let Some((sn, _cl, _cm)) = Self::resolve_sprite_flash_member(datum)? {
                     let target = reserve_player_ref(|player| player.get_datum(&args[0]).string_value())?;
-                    let prop_num = reserve_player_ref(|player| player.get_datum(&args[1]).int_value())?;
-                    match ruffle_get_flash_property(sn, &target, prop_num) {
-                        Ok(val) => {
-                            if let Some(s) = val.as_string() {
-                                return reserve_player_mut(|player| {
-                                    Ok(player.alloc_datum(Datum::String(s)))
-                                });
-                            }
-                        }
-                        Err(e) => warn!("sprite.getFlashProperty error: {:?}", e),
-                    }
+                    return get_flash_property(sn, &target, &args[1]);
                 }
                 Ok(DatumRef::Void)
             }

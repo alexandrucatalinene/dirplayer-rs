@@ -11,6 +11,7 @@ use super::{
         prop_list::PropListDatumHandlers,
         rect::RectDatumHandlers,
         script_instance::{ScriptInstanceDatumHandlers, ScriptInstanceUtils},
+        sprite::get_flash_property,
     },
     movie::MovieHandlers,
     net::NetHandlers,
@@ -78,9 +79,6 @@ extern "C" {
     /// 1 = #normal, 2 = #button, 3 = #editText (Director Flash hitTest values).
     #[wasm_bindgen(js_name = "dirplayer_ruffleHitTest")]
     fn ruffle_hit_test(sprite_num: i32, x: f64, y: f64) -> i32;
-
-    #[wasm_bindgen(js_name = "dirplayer_ruffleGetFlashProperty", catch)]
-    fn ruffle_get_flash_property(sprite_num: i32, target: &str, prop_num: i32) -> Result<JsValue, JsValue>;
 
     #[wasm_bindgen(js_name = "dirplayer_ruffleSetFlashProperty")]
     fn ruffle_set_flash_property(sprite_num: i32, target: &str, prop_num: i32, value: &str);
@@ -1561,20 +1559,8 @@ impl BuiltInHandlerManager {
                     let target = reserve_player_ref(|player| {
                         player.get_datum(&args[1]).string_value()
                     })?;
-                    let prop_num = reserve_player_ref(|player| {
-                        player.get_datum(&args[2]).int_value()
-                    })?;
                     if let Some((sn, _cl, _cm)) = member_ref {
-                        match ruffle_get_flash_property(sn, &target, prop_num) {
-                            Ok(val) => {
-                                if let Some(s) = val.as_string() {
-                                    return reserve_player_mut(|player| {
-                                        Ok(player.alloc_datum(Datum::String(s)))
-                                    });
-                                }
-                            }
-                            Err(e) => warn!("getFlashProperty error: {:?}", e),
-                        }
+                        return get_flash_property(sn, &target, &args[2]);
                     }
                 }
                 Ok(DatumRef::Void)

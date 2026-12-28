@@ -12,7 +12,7 @@ use crate::{
 use super::{
     allocator::ScriptInstanceAllocatorTrait,
     cast_lib::CastMemberRef, handlers::datum_handlers::script_instance::ScriptInstanceUtils,
-    player_call_script_handler, player_semaphone, reserve_player_ref,
+    player_call_script_handler, player_call_script_handler_raw_args, player_semaphone, reserve_player_ref,
     script_ref::ScriptInstanceRef, DatumRef, ScriptError, ScriptErrorCode, ScriptReceiver,
     score::ScoreRef,
 };
@@ -451,6 +451,14 @@ pub async fn player_invoke_static_event(
     handler_name: Symbol,
     args: &Vec<DatumRef>,
 ) -> Result<bool, ScriptError> {
+    player_invoke_static_event_with_args(handler_name, args, false).await
+}
+
+async fn player_invoke_static_event_with_args(
+    handler_name: Symbol,
+    args: &Vec<DatumRef>,
+    use_raw_arg_list: bool,
+) -> Result<bool, ScriptError> {
     let active_static_scripts = reserve_player_mut(|player| {
         let frame_script = player
             .movie
@@ -531,10 +539,11 @@ pub async fn player_invoke_static_event(
                 .active_static_event_handlers
                 .push((script_member_ref.clone(), handler_name.to_owned().to_string(), args.clone()));
         });
-        let call_result = player_call_script_handler(
-            receiver,  // Changed from None to receiver
+        let call_result = player_call_script_handler_raw_args(
+            receiver,
             (script_member_ref, handler_name),
-            args
+            args,
+            use_raw_arg_list,
         ).await;
         reserve_player_mut(|player| {
             player.active_static_event_handlers.pop();
@@ -1292,21 +1301,28 @@ pub async fn tick_w3d_collisions() {
     if fires.is_empty() { return; }
     player_wait_available().await;
     for fire in fires {
+        let handler = Symbol::from_str(&fire.handler);
         if let Some(inst) = fire.instance {
             // Script-instance target: `me` is the instance, collisionData is the
             // single explicit arg (`on handler me, collisionData`).
-            let _ = player_invoke_event_to_instances(Symbol::from_str(&fire.handler), &vec![fire.data], &vec![inst]).await;
+            let _ = player_invoke_event_to_instances(handler, &vec![fire.data], &vec![inst]).await;
+        } else if let Some(target) = fire.target {
+            let target_handler = reserve_player_ref(|player| {
+                let member = match player.get_datum(&target) {
+                    Datum::CastMember(member) | Datum::ScriptRef(member) => member,
+                    _ => return None,
+                };
+                player.movie.cast_manager.get_script_by_ref(member)?.get_own_handler_ref(handler)
+            });
+            // The registered target is already argument 1, even when named `me`.
+            let args = vec![target, fire.data];
+            if let Some(target_handler) = target_handler {
+                let _ = player_call_script_handler_raw_args(None, target_handler, &args, true).await;
+            } else {
+                let _ = player_invoke_static_event_with_args(handler, &args, true).await;
+            }
         } else {
-            // Non-instance target (e.g. `setCollisionCallback(#collision, member("scene"))`):
-            // Director passes the registered object as the handler's FIRST arg and
-            // collisionData as the SECOND (`on collision target, collisionData`).
-            // Without the target, collisionData lands in the first param and the
-            // collisionData param is VOID (Splat's `on collision s, collisionData`).
-            let args = match fire.target {
-                Some(target) => vec![target, fire.data],
-                None => vec![fire.data],
-            };
-            let _ = player_invoke_static_event(Symbol::from_str(&fire.handler), &args).await;
+            let _ = player_invoke_static_event(handler, &vec![fire.data]).await;
         }
     }
 }
