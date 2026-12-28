@@ -1,0 +1,98 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use vm_rust::player::{
+    cast_member::{HavokPhysicsState, HavokRigidBody, RestingContact},
+    handlers::datum_handlers::cast_member::havok_physics::{CollisionMesh, step_native},
+    symbols::builtin::BuiltInSymbol,
+};
+
+fn chassis_on_track(received_force: bool, height: f64) -> HavokPhysicsState {
+    let track = BuiltInSymbol::Ground.into();
+    let mut mesh = CollisionMesh {
+        name: track,
+        vertices: vec![[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]],
+        triangles: vec![[0, 1, 2]],
+        aabb_min: [0.0; 3],
+        aabb_max: [0.0; 3],
+        body_index: Some(0),
+        lifetime_body_index: None,
+    };
+    mesh.compute_aabb();
+    let mut floor = HavokRigidBody::new_fixed(track, false);
+    floor.restitution = 0.0;
+    let mut chassis = HavokRigidBody::new_movable(BuiltInSymbol::Model.into(), 5000.0, true);
+    chassis.position[2] = height;
+    chassis.driven = true;
+    chassis.received_force = received_force;
+    chassis.friction = 0.0;
+    chassis.restitution = 0.0;
+    chassis.inertia_half_extents = [1.5, 3.2, 0.31];
+    for x in [-1.5, 1.5] {
+        for y in [-3.2, 3.2] {
+            for z in [-0.15, 0.47] {
+                chassis.collision_hull_local.push([x, y, z]);
+            }
+        }
+    }
+    HavokPhysicsState {
+        gravity: [0.0, 0.0, -90.81],
+        tolerance: 0.3,
+        rigid_bodies: vec![floor, chassis],
+        collision_meshes: vec![mesh],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn chassis_can_descend_into_suspension_range_before_the_first_force() {
+    let mut state = chassis_on_track(false, 5.0);
+    let mesh = &mut state.collision_meshes[0];
+    mesh.vertices = vec![[-0.4, -0.5, 0.0], [0.0, 0.5, 0.0], [0.4, -0.5, 0.0]];
+    mesh.compute_aabb();
+    for _ in 0..45 {
+        step_native(&mut state, 0.0254, 5);
+    }
+    let height = state.rigid_bodies[1].position[2];
+    assert!((0.15..1.74).contains(&height), "chassis height: {height}");
+}
+
+#[test]
+fn low_speed_hull_contacts_do_not_snap_to_the_longest_half_extent() {
+    let mut state = chassis_on_track(true, 0.44);
+    for _ in 0..8 {
+        step_native(&mut state, 0.0254, 5);
+    }
+    let height = state.rigid_bodies[1].position[2];
+    assert!((0.4..0.5).contains(&height), "chassis height: {height}");
+}
+
+#[test]
+fn stale_spherical_support_is_discarded_when_a_hull_becomes_driven() {
+    let mut state = chassis_on_track(false, 3.5);
+    let chassis = &mut state.rigid_bodies[1];
+    chassis.driven = false;
+    chassis.resting_normal = Some(RestingContact {
+        normal: [0.0, 0.0, 1.0],
+        plane_point: [0.0; 3],
+        ground_friction: 0.0,
+        aabb_min: [-20.0, -20.0, 0.0],
+        aabb_max: [20.0, 20.0, 0.0],
+    });
+    chassis.received_force = true;
+    step_native(&mut state, 0.0254, 5);
+    let chassis = &state.rigid_bodies[1];
+    assert!(chassis.resting_normal.is_none());
+    assert!(chassis.position[2] < 3.5);
+}
+
+#[test]
+fn resting_hull_does_not_shorten_the_step_for_a_free_body() {
+    let mut state = chassis_on_track(false, 0.45);
+    let mut free = HavokRigidBody::new_movable(BuiltInSymbol::RigidBody.into(), 1.0, false);
+    free.position = [0.0, 100.0, 100.0];
+    free.linear_velocity[0] = 4.0;
+    state.rigid_bodies.push(free);
+    step_native(&mut state, 0.025, 5);
+    let distance = state.rigid_bodies[2].position[0];
+    assert!((distance - 0.1).abs() < 1e-6, "free body traveled {distance}");
+}
