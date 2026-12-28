@@ -1,7 +1,10 @@
 //! Native Havok physics engine — complete port from C# reference implementation.
 //! Reverse-engineered from PPC/x86 decompilation of Havok Xtra 10.1.
 
-use crate::player::{cast_member::HavokPhysicsState, symbols::{builtin::BuiltInSymbol, symbol::Symbol}};
+use crate::player::{
+    cast_member::{HavokPhysicsState, HavokRigidBody},
+    symbols::{builtin::BuiltInSymbol, symbol::Symbol},
+};
 
 thread_local! {
     /// True while a Havok STEP CALLBACK (registerStepCallback) is executing.
@@ -568,12 +571,18 @@ pub fn detect_body_contacts(
     meshes: &[CollisionMesh], pos: V3, half_extents: V3, body_idx: usize, tolerance: f64, passive: bool,
     bodies: &[crate::player::cast_member::HavokRigidBody],
 ) -> Vec<CollisionContact> {
+    let body = &bodies[body_idx];
+    let hull_support = uses_hull_support(body);
     // Broad-phase cull uses the largest half-extent. NON-passive scenes (the
     // tuned SuperSonic car) keep the original sphere-radius narrow phase with no
     // margin, since that's what their handling was calibrated against. Passive
     // scenes use the box-support narrow phase + contact margin so resting boxes
     // sit flush and a stack stays coupled.
-    let max_r = half_extents[0].max(half_extents[1]).max(half_extents[2]) + tolerance;
+    let max_r = if hull_support {
+        body.collision_hull_local.iter().copied().map(v3_len_sq).fold(0.0, f64::max).sqrt()
+    } else {
+        half_extents[0].max(half_extents[1]).max(half_extents[2])
+    } + tolerance;
     let margin = if passive { CONTACT_MARGIN } else { 0.0 };
     let mut contacts = Vec::new();
     for (mesh_idx, mesh) in meshes.iter().enumerate() {
@@ -599,11 +608,20 @@ pub fn detect_body_contacts(
             let v0 = mesh.vertices[tri[0] as usize];
             let v1 = mesh.vertices[tri[1] as usize];
             let v2 = mesh.vertices[tri[2] as usize];
-            let normal = v3_normalized(v3_cross(v3_sub(v1, v0), v3_sub(v2, v0)));
+            let mut normal = v3_normalized(v3_cross(v3_sub(v1, v0), v3_sub(v2, v0)));
             if v3_len_sq(normal) < 1e-10 { continue; }
-            // Passive: exact box support along the triangle normal. Non-passive:
-            // original isotropic sphere radius.
-            let eff_radius = if passive {
+            let mut dist = v3_dot(v3_sub(pos, v0), normal);
+            if !passive && dist.abs() > max_r { continue; }
+            if hull_support && dist < 0.0 {
+                normal = v3_neg(normal);
+                dist = -dist;
+            }
+            let proj = v3_sub(pos, v3_scale(normal, dist));
+            let inside_face = pt_in_tri_3d(proj, v0, v1, v2);
+            if !inside_face && !passive { continue; }
+            let eff_radius = if hull_support {
+                hull_support_distance(body, normal) + tolerance
+            } else if passive {
                 half_extents[0]*normal[0].abs()
               + half_extents[1]*normal[1].abs()
               + half_extents[2]*normal[2].abs()
@@ -611,11 +629,9 @@ pub fn detect_body_contacts(
             } else {
                 max_r
             };
-            let dist = v3_dot(v3_sub(pos, v0), normal);
             if dist.abs() > eff_radius { continue; }
             if dist < -eff_radius * 2.0 { continue; }
-            let proj = v3_sub(pos, v3_scale(normal, dist));
-            if pt_in_tri_3d(proj, v0, v1, v2) {
+            if inside_face {
                 let depth = eff_radius - dist;
                 if depth > -margin {
                     // Impact speed at the contact point, captured before the
@@ -1792,8 +1808,14 @@ fn step_single(state: &mut HavokPhysicsState, dt: f64) {
         // Phase 5: Detect transient collisions (body vs static mesh)
         let contacts = detect_all_collisions(state);
         let has_collisions = !contacts.is_empty();
+        // Persistent hull support must not shrink the substep for every body.
+        let needs_bisection = contacts.iter().any(|c| {
+            !uses_hull_support(&state.rigid_bodies[c.body_a])
+                || c.normal_rel_vel >= REST_VEL_THRESHOLD
+                || c.body_b.is_some_and(|b| !state.rigid_bodies[b].pinned)
+        });
 
-        if !passive && has_collisions && remaining > MIN_BISECTION_DT && retries < MAX_BISECTION_RETRIES {
+        if !passive && needs_bisection && remaining > MIN_BISECTION_DT && retries < MAX_BISECTION_RETRIES {
             // Collision detected — rollback and bisect
             for rb in &mut state.rigid_bodies {
                 if !rb.pinned && rb.active {
@@ -1885,7 +1907,7 @@ fn step_single(state: &mut HavokPhysicsState, dt: f64) {
                         }
                         // Resting contact only for a body resting on another
                         // body's OWNED static mesh (SuperSonic car on terrain).
-                        if c.body_b.is_some() && vn.abs() < 10.0 {
+                        if c.body_b.is_some() && vn.abs() < 10.0 && !uses_hull_support(rb) {
                             if let Some(m) = state.collision_meshes.iter().find(|m| m.body_index == c.body_b) {
                                 rb.resting_normal = Some(crate::player::cast_member::RestingContact {
                                     normal: c.normal,
@@ -1970,13 +1992,20 @@ fn apply_ground_constraints(state: &mut HavokPhysicsState) {
     if !state.use_ground_constraint { return; }
     if state.collision_meshes.is_empty() && state.ground_z <= -1e10 { return; }
 
-    let half_z = state.ground_body_half_z;
-
     for bi in 0..state.rigid_bodies.len() {
-        if state.rigid_bodies[bi].pinned || !state.rigid_bodies[bi].active || state.rigid_bodies[bi].inverse_mass <= 0.0 {
+        let body = &state.rigid_bodies[bi];
+        if body.pinned || !body.active || body.inverse_mass <= 0.0 {
             continue;
         }
-        let pos = state.rigid_bodies[bi].position;
+        let pos = body.position;
+        let (below_origin, above_origin) = if uses_hull_support(body) {
+            (
+                hull_support_distance(body, [0.0, 0.0, 1.0]),
+                hull_support_distance(body, [0.0, 0.0, -1.0]),
+            )
+        } else {
+            (state.ground_body_half_z, state.ground_body_half_z)
+        };
 
         if !state.collision_meshes.is_empty() {
             // A GROUND constraint must never pick a surface ABOVE the body. The
@@ -1990,7 +2019,7 @@ fn apply_ground_constraints(state: &mut HavokPhysicsState) {
             // be stayed in. Cap the search at the body's own top; anything the
             // clamp legitimately rescues (a body sunk through the surface it was
             // resting on) is below that by definition.
-            let search_ceiling = pos[2] + half_z;
+            let search_ceiling = pos[2] + above_origin;
             if let Some(ground_z) = find_ground_z(
                 &state.collision_meshes,
                 &state.rigid_bodies,
@@ -1998,7 +2027,7 @@ fn apply_ground_constraints(state: &mut HavokPhysicsState) {
                 pos[1],
                 search_ceiling,
             ) {
-                let body_bottom = pos[2] - half_z;
+                let body_bottom = pos[2] - below_origin;
                 // Safety net: only clamp if body penetrates MORE than 5 units below ground.
                 // Normal suspension is handled by the game's Lingo spring forces.
                 // The car needs to be free to oscillate above the ground mesh.
@@ -2014,7 +2043,7 @@ fn apply_ground_constraints(state: &mut HavokPhysicsState) {
                     // car sinks into the road coming out of a loop and loses
                     // speed. The 5-unit trigger stays as hysteresis so normal
                     // suspension travel is still the Lingo springs' job.
-                    state.rigid_bodies[bi].position[2] = ground_z + half_z;
+                    state.rigid_bodies[bi].position[2] = ground_z + below_origin;
                     // Bleed BOTH directions by half, symmetrically.
                     //
                     // ZEROING the downward velocity was tried and reverted: it
@@ -2038,9 +2067,9 @@ fn apply_ground_constraints(state: &mut HavokPhysicsState) {
             }
         } else if state.ground_z > -1e10 {
             // Flat ground fallback (no mesh)
-            let body_bottom = pos[2] - half_z;
+            let body_bottom = pos[2] - below_origin;
             if body_bottom < state.ground_z + 0.5 {
-                state.rigid_bodies[bi].position[2] = state.ground_z + half_z;
+                state.rigid_bodies[bi].position[2] = state.ground_z + below_origin;
                 let vz = state.rigid_bodies[bi].linear_velocity[2];
                 if vz > 0.0 { state.rigid_bodies[bi].linear_velocity[2] = 0.0; }
                 else if vz < -0.01 { state.rigid_bodies[bi].linear_velocity[2] *= -0.05; }
@@ -2060,6 +2089,10 @@ fn apply_surface_contacts(state: &mut HavokPhysicsState, dt: f64) {
             Some(rc) => rc.clone(),
             None => continue,
         };
+        if uses_hull_support(&state.rigid_bodies[bi]) {
+            state.rigid_bodies[bi].resting_normal = None;
+            continue;
+        }
         if state.rigid_bodies[bi].pinned || !state.rigid_bodies[bi].active
             || state.rigid_bodies[bi].inverse_mass <= 0.0 { continue; }
 
@@ -2197,6 +2230,16 @@ fn detect_body_body_collisions(state: &HavokPhysicsState) -> Vec<CollisionContac
     out
 }
 
+fn uses_hull_support(body: &HavokRigidBody) -> bool {
+    (body.driven || body.received_force) && !body.collision_hull_local.is_empty()
+}
+
+fn hull_support_distance(body: &HavokRigidBody, normal: V3) -> f64 {
+    let [w, x, y, z] = body.orientation;
+    let local_normal = quat_rotate_v([w, -x, -y, -z], v3_neg(normal));
+    body.collision_hull_local.iter().map(|&v| v3_dot(v, local_normal)).fold(f64::NEG_INFINITY, f64::max)
+}
+
 /// Detect all transient collisions (body vs static mesh walls/obstacles).
 fn detect_all_collisions(state: &HavokPhysicsState) -> Vec<CollisionContact> {
     if state.collision_meshes.is_empty() { return Vec::new(); }
@@ -2230,7 +2273,7 @@ fn detect_all_collisions(state: &HavokPhysicsState) -> Vec<CollisionContact> {
         // box — a car chassis is far thinner than its box, whose corners otherwise
         // ram a rising loop wall the real hull clears. Everything else keeps the
         // box-support narrow phase it was tuned against.
-        let contacts = if rb.received_force && !rb.collision_hull_local.is_empty() {
+        let contacts = if rb.received_force && uses_hull_support(rb) {
             let hull_world: Vec<V3> = rb.collision_hull_local.iter()
                 .map(|l| v3_add(rb.position, quat_rotate_v(rb.orientation, *l)))
                 .collect();
