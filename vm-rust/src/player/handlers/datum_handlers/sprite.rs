@@ -341,7 +341,7 @@ impl SpriteDatumHandlers {
         // async-dispatch overhead. Cleared on member unload/swap so it re-waits.
         if matches!(
             name_lower.as_str(),
-            "getvariable" | "setvariable" | "callfunction" | "setcallback"
+            "getvariable" | "callfunction" | "setcallback"
         ) {
             let ready = reserve_player_ref(|player| {
                 match player.get_datum(datum).to_sprite_ref() {
@@ -355,7 +355,7 @@ impl SpriteDatumHandlers {
         let is_sync_handler = matches!(name_lower.as_str(),
             "intersects" | "getprop" | "getat" | "setat" | "getaprop" | "setaprop" | "pointtoword" | "pointtoline" |
             "gotoframe" | "callframe" | "stop" | "play" | "rewind" | "hold" |
-            "newobject" |
+            "newobject" | "setvariable" |
             "hittest" | "getflashproperty" | "setflashproperty" | "telltarget" | "endtelltarget" |
             "findlabel" | "flashtostage" | "stagetoflash" | "mapstagetomember" | "getpropref" |
             // `camera` belongs with the other 3D camera-list accessors: it must reach
@@ -1570,7 +1570,7 @@ impl SpriteDatumHandlers {
         let name_lower = handler_name.to_lowercase();
         if matches!(
             name_lower.as_str(),
-            "getvariable" | "setvariable" | "callfunction" | "setcallback"
+            "getvariable" | "callfunction" | "setcallback"
         ) {
             // Reached only for a sprite NOT yet whitelisted (has_async_handler
             // routes whitelisted sprites straight to the sync path). If its
