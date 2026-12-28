@@ -15,6 +15,10 @@ pub fn mark_transform_dirty(datum_ref: &crate::player::DatumRef) {
     DIRTY_TRANSFORM_IDS.with(|d| d.borrow_mut().insert(datum_ref.unwrap()));
 }
 
+pub(super) fn is_transform_dirty(datum_ref: &crate::player::DatumRef) -> bool {
+    DIRTY_TRANSFORM_IDS.with(|ids| ids.borrow().contains(&datum_ref.unwrap()))
+}
+
 pub fn take_dirty_ids() -> HashSet<usize> {
     DIRTY_TRANSFORM_IDS.with(|d| std::mem::take(&mut *d.borrow_mut()))
 }
@@ -205,6 +209,29 @@ impl Transform3dDatumHandlers {
             "interpolateto" => Self::interpolate_to(datum, args),
             "getat" => Self::get_at(datum, args),
             "setat" => Self::set_at(datum, args),
+            "setprop" => {
+                if args.len() != 2 && args.len() != 3 {
+                    return Err(ScriptError::new("transform.setProp expects a property, optional index and value".into()));
+                }
+                reserve_player_mut(|player| {
+                    let prop_name = player.get_datum(&args[0]).symbol_value()?;
+                    if args.len() == 2 {
+                        Self::set_prop(player, datum, prop_name, &args[1])?;
+                    } else {
+                        let index = player.get_datum(&args[1]).int_value()?;
+                        if !(1..=3).contains(&index) {
+                            return Err(ScriptError::new(format!("Transform property index out of bounds: {index}")));
+                        }
+                        let Datum::Vector(mut vector) = Self::get_prop(player, datum, prop_name)? else {
+                            return Err(ScriptError::new("Expected a vector transform property".into()));
+                        };
+                        vector[(index - 1) as usize] = player.get_datum(&args[2]).to_float()?;
+                        let value = player.alloc_datum(Datum::Vector(vector));
+                        Self::set_prop(player, datum, prop_name, &value)?;
+                    }
+                    Ok(DatumRef::Void)
+                })
+            }
             "getprop" | "getpropref" => {
                 // transform.rotation[3] → getProp(#rotation, 3)
                 reserve_player_mut(|player| {
@@ -687,7 +714,7 @@ fn matrix_to_euler(m: &[f64; 16]) -> (f64, f64, f64) {
         rz = (n[1] / cy).atan2(n[0] / cy);
     } else {
         rx = 0.0;
-        rz = n[4].atan2(n[5]);
+        rz = (-n[4]).atan2(n[5]);
     }
 
     (rx.to_degrees(), ry.to_degrees(), rz.to_degrees())

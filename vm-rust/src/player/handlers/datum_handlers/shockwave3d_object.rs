@@ -7761,44 +7761,109 @@ fn node_world_matrix(
     result
 }
 
-/// `model.boundingSphere` — [center, radius] in world space, covering the node
-/// and all its descendants (Director 11.5 Scripting Dictionary, `boundingSphere`).
-///
-/// Vertices come from the node's model resource (CLOD meshes, or a raw mesh of
-/// the same name), transformed to world space by the node's world matrix. The
-/// center is the midpoint of the world-space AABB and the radius the greatest
-/// distance from it to any vertex — a sphere that provably contains every point,
-/// which is what the property promises.
-///
-/// A node with no geometry of its own (a group, light, camera, or an empty
-/// parent) still contributes its own origin, so a childless one yields
-/// [its world position, 0.0] rather than collapsing to the scene origin.
+fn bounding_sphere_nodes(scene: &W3dScene, root: Symbol) -> Vec<Symbol> {
+    let mut names = vec![root];
+    let mut next = 0;
+    while next < names.len() {
+        let parent = names[next];
+        next += 1;
+        for node in &scene.nodes {
+            if node.parent_name == parent && !names.contains(&node.name) {
+                names.push(node.name);
+            }
+        }
+    }
+    names
+}
+
+pub(super) fn raycast_transform_snapshot(
+    player: &crate::player::DirPlayer,
+    scene: &W3dScene,
+    member_ref: &crate::player::cast_lib::CastMemberRef,
+) -> std::collections::HashMap<Symbol, [f32; 16]> {
+    let Some(w3d) = player.movie.cast_manager.find_member_by_ref(member_ref)
+        .and_then(|member| member.member_type.as_shockwave3d()) else {
+        return std::collections::HashMap::new();
+    };
+    scene.nodes.iter().map(|node| {
+        let motion = keyframe_motion_matrix(w3d, node.name);
+        let placement = pending_node_transform(player, w3d, node.name)
+            .or_else(|| w3d.runtime_state.node_transforms.get(&node.name).copied());
+        let transform = match (placement, motion) {
+            (Some(placement), Some(motion)) => mat4_mul_f32(&placement, &motion),
+            (Some(placement), None) => placement,
+            (None, Some(motion)) => mat4_mul_f32(&motion, &node.transform),
+            (None, None) => node.transform,
+        };
+        (node.name, transform)
+    }).collect()
+}
+
+pub(super) fn cached_model_bounding_sphere(
+    player: &mut crate::player::DirPlayer,
+    scene: &std::rc::Rc<W3dScene>,
+    model_name: Symbol,
+    member_ref: &crate::player::cast_lib::CastMemberRef,
+    transforms: &std::collections::HashMap<Symbol, [f32; 16]>,
+) -> ([f64; 3], f64) {
+    if let Some(w3d) = player.movie.cast_manager.find_member_by_ref(member_ref)
+        .and_then(|member| member.member_type.as_shockwave3d())
+    {
+        if w3d.runtime_state.raycast_bounds_scene.as_ptr() == std::rc::Rc::as_ptr(scene) {
+            if let Some(cached) = w3d.runtime_state.raycast_bounds.get(&model_name) {
+                if cached.transforms.iter().all(|(name, matrix)| transforms.get(name) == Some(matrix)) {
+                    return (cached.center, cached.radius);
+                }
+            }
+        }
+    }
+
+    let (center, radius) = model_bounding_sphere(player, scene, model_name.as_str(), member_ref);
+    let mut names = bounding_sphere_nodes(scene, model_name);
+    let mut parent = scene.nodes.iter().find(|node| node.name == model_name)
+        .map(|node| node.parent_name).unwrap_or_default();
+    for _ in 0..20 {
+        if parent.is_empty() || parent == BuiltInSymbol::World {
+            break;
+        }
+        if !names.contains(&parent) {
+            names.push(parent);
+        }
+        let Some(node) = scene.nodes.iter().find(|node| node.name == parent) else { break };
+        parent = node.parent_name;
+    }
+    let dependencies = names.into_iter().filter_map(|name| {
+        transforms.get(&name).copied().map(|matrix| (name, matrix))
+    }).collect();
+    if let Some(member) = player.movie.cast_manager.find_mut_member_by_ref(member_ref) {
+        if let crate::player::cast_member::CastMemberType::Shockwave3d(w3d) = &mut member.member_type {
+            if w3d.runtime_state.raycast_bounds_scene.as_ptr() != std::rc::Rc::as_ptr(scene) {
+                w3d.runtime_state.raycast_bounds.clear();
+                w3d.runtime_state.raycast_bounds_scene = std::rc::Rc::downgrade(scene);
+            }
+            w3d.runtime_state.raycast_bounds.insert(model_name,
+                crate::player::cast_member::ModelBoundingSphereCacheEntry {
+                    center, radius, transforms: dependencies,
+                });
+        }
+    }
+    (center, radius)
+}
+
 fn model_bounding_sphere(
     player: &crate::player::DirPlayer,
     scene: &W3dScene,
     model_name: &str,
     member_ref: &crate::player::cast_lib::CastMemberRef,
 ) -> ([f64; 3], f64) {
-    // The node plus every descendant (case-insensitive parent match, as elsewhere).
-    let mut names: Vec<String> = vec![model_name.to_string()];
-    let mut stack = vec![model_name.to_string()];
-    while let Some(parent) = stack.pop() {
-        for n in &scene.nodes {
-            if n.parent_name.eq_ignore_ascii_case(&parent)
-                && !names.iter().any(|e| e.eq_ignore_ascii_case(&n.name.as_str()))
-            {
-                names.push(n.name.clone().to_string());
-                stack.push(n.name.clone().to_string());
-            }
-        }
-    }
+    let names = bounding_sphere_nodes(scene, Symbol::from_str(model_name));
 
     let mut min = [f64::MAX; 3];
     let mut max = [f64::MIN; 3];
     let mut points: Vec<[f64; 3]> = Vec::new();
 
     for name in &names {
-        let world = node_world_matrix(player, scene, member_ref, Symbol::from_str(&*name));
+        let world = node_world_matrix(player, scene, member_ref, *name);
         let node = scene.nodes.iter().find(|n| n.name == *name);
 
         // Collect this node's local-space vertices.
@@ -7814,10 +7879,8 @@ fn model_bounding_sphere(
                     local.extend_from_slice(&mesh.positions);
                 }
             }
-            if local.is_empty() {
-                if let Some(raw) = scene.raw_meshes.iter().find(|m| m.name.eq_ignore_ascii_case(&key.as_str())) {
-                    local.extend_from_slice(&raw.positions);
-                }
+            for raw in scene.raw_meshes.iter().filter(|mesh| mesh.name == key) {
+                local.extend_from_slice(&raw.positions);
             }
         }
         // No geometry: contribute the node's own origin so groups/lights still
@@ -7862,28 +7925,33 @@ fn model_bounding_sphere(
     (center, radius_sq.sqrt())
 }
 
+fn pending_node_transform(
+    player: &crate::player::DirPlayer,
+    w3d: &crate::player::cast_member::Shockwave3dMember,
+    node_name: Symbol,
+) -> Option<[f32; 16]> {
+    let datum = w3d.runtime_state.node_transform_datums.get(&node_name)?;
+    if !super::transform3d::is_transform_dirty(datum) {
+        return None;
+    }
+    match player.get_datum(datum) {
+        Datum::Transform3d(matrix) => Some((**matrix).map(|value| value as f32)),
+        _ => None,
+    }
+}
+
 fn get_node_transform_live(
     player: &crate::player::DirPlayer,
     member_ref: &crate::player::cast_lib::CastMemberRef,
     node_name: Symbol,
 ) -> [f32; 16] {
-    let dr_opt = player.movie.cast_manager.find_member_by_ref(member_ref)
-        .and_then(|m| m.member_type.as_shockwave3d())
-        .and_then(|w3d| {
-            w3d.runtime_state.node_transform_datums.get(&node_name).cloned()
-        });
-    if let Some(dr) = dr_opt {
-        if let Datum::Transform3d(m) = player.get_datum(&dr) {
-            let mut out = [0.0f32; 16];
-            for i in 0..16 { out[i] = m[i] as f32; }
-            // The persistent datum is the script's placement; a playing keyframePlayer
-            // still applies on top of it, same as get_node_transform's override branch.
-            let motion = player.movie.cast_manager.find_member_by_ref(member_ref)
-                .and_then(|m| m.member_type.as_shockwave3d())
-                .and_then(|w3d| keyframe_motion_matrix(w3d, node_name));
-            return match motion {
-                Some(km) => mat4_mul_f32(&out, &km),
-                None => out,
+    if let Some(w3d) = player.movie.cast_manager.find_member_by_ref(member_ref)
+        .and_then(|member| member.member_type.as_shockwave3d())
+    {
+        if let Some(placement) = pending_node_transform(player, w3d, node_name) {
+            return match keyframe_motion_matrix(w3d, node_name) {
+                Some(motion) => mat4_mul_f32(&placement, &motion),
+                None => placement,
             };
         }
     }
@@ -8117,8 +8185,15 @@ fn get_persistent_node_transform(
         return datum_ref;
     }
 
-    // Create new persistent datum from current transform
-    let m = get_node_transform(player, member_ref, key);
+    let m = player.movie.cast_manager.find_member_by_ref(member_ref)
+        .and_then(|member| member.member_type.as_shockwave3d())
+        .and_then(|w3d| {
+            w3d.runtime_state.node_transforms.get(&key).copied().or_else(|| {
+                w3d.parsed_scene.as_ref()?.nodes.iter().find(|node| node.name == key)
+                    .map(|node| node.transform)
+            })
+        })
+        .unwrap_or(IDENTITY);
     let m64: [f64; 16] = m.map(|v| v as f64);
     let datum_ref = player.alloc_datum(Datum::transform3d(m64));
 

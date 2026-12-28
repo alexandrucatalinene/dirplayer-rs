@@ -2891,7 +2891,7 @@ impl Shockwave3dMemberHandlers {
                     use crate::player::handlers::datum_handlers::prop_list::PropListUtils;
                     let mut max_models: i32 = 100;
                     let mut detailed = false;
-                    let mut max_dist: f32 = 100000.0;
+                    let mut max_dist: Option<f64> = None;
                     // #modelList: a list of model REFERENCES to restrict the cast to.
                     // Per the Director 11.5 Scripting Dictionary entry for modelsUnderRay:
                     // "Model references not included in this list are ignored, even if they
@@ -2917,8 +2917,8 @@ impl Shockwave3dMemberHandlers {
                         if player.get_datum(&v).string_value().unwrap_or_default().eq_ignore_ascii_case("detailed") { detailed = true; }
                         let v = PropListUtils::get_by_concrete_key(&map, &Datum::Symbol(Symbol::from_str(&"maxDistance".to_owned())), &player.allocator, map_sorted)?;
                         match player.get_datum(&v) {
-                            Datum::Int(i) => max_dist = *i as f32,
-                            Datum::Float(f) => max_dist = *f as f32,
+                            Datum::Int(i) => max_dist = Some(*i as f64),
+                            Datum::Float(f) => max_dist = Some(*f),
                             _ => {}
                         }
                         let v = PropListUtils::get_by_concrete_key(&map, &Datum::Symbol(Symbol::from_str(&"modelList".to_owned())), &player.allocator, map_sorted)?;
@@ -2952,10 +2952,12 @@ impl Shockwave3dMemberHandlers {
                     };
 
                     // Get runtime node transforms and build exclusion set for invisible/detached models
-                    let (node_transforms, excluded_nodes) = {
+                    let (node_transforms, mut excluded_nodes) = {
                         let member = player.movie.cast_manager.find_member_by_ref(&member_ref);
                         if let Some(w3d) = member.and_then(|m| m.member_type.as_shockwave3d()) {
-                            let transforms = w3d.runtime_state.node_transforms.clone();
+                            let transforms = scene.as_ref().map(|scene| {
+                                super::super::shockwave3d_object::raycast_transform_snapshot(player, scene, &member_ref)
+                            }).unwrap_or_default();
                             let mut excluded = std::collections::HashSet::new();
                             // NOTE: do NOT exclude models by visibility. Per the Director
                             // 11.5 dictionary, modelsUnderRay filters only by the optional
@@ -3010,26 +3012,31 @@ impl Shockwave3dMemberHandlers {
                             origin: [origin[0] as f32, origin[1] as f32, origin[2] as f32],
                             direction: norm_dir,
                         };
-                        // Director parameterizes the ray as origin + t*direction with
-                        // t in [0, maxDistance], so maxDistance is measured in units of
-                        // the DIRECTION VECTOR's length, not world units. The world reach
-                        // is therefore maxDistance * |direction|. We cast with a unit
-                        // direction, so scale the world cutoff by |direction| to match.
-                        // SweeTarts' snake ground-snap casts vector(0,-15,0) with
-                        // maxDistance 100 → 1500 units of reach; treating it as 100 world
-                        // units fell ~7 units short of the platform 107 below the spawn
-                        // origin, so the snake never seated ("can't move before it jumps").
-                        let world_max_dist = if dir_len > 1e-10 {
-                            max_dist * dir_len as f32
-                        } else {
-                            max_dist
-                        };
+                        if let Some(max_dist) = max_dist {
+                            for node in &scene.nodes {
+                                if node.node_type != crate::director::chunks::w3d::types::W3dNodeType::Model
+                                    || excluded_nodes.contains(&node.name)
+                                    || (model_list_present && !model_whitelist.contains(&node.name))
+                                {
+                                    continue;
+                                }
+                                let (center, radius) = super::super::shockwave3d_object::cached_model_bounding_sphere(
+                                    player, &scene, node.name, &member_ref, node_transforms.as_ref().unwrap(),
+                                );
+                                let distance = ((center[0] - origin[0]).powi(2)
+                                    + (center[1] - origin[1]).powi(2)
+                                    + (center[2] - origin[2]).powi(2)).sqrt();
+                                if distance - radius > max_dist {
+                                    excluded_nodes.insert(node.name);
+                                }
+                            }
+                        }
                         let excluded_ref = if excluded_nodes.is_empty() { None } else { Some(&excluded_nodes) };
                         // Presence, not emptiness: a supplied-but-empty #modelList is a
                         // whitelist that includes nothing, which must yield no hits.
                         let included_ref = if model_list_present { Some(&model_whitelist) } else { None };
                         let hits = raycast_scene_multi(
-                            &ray, &scene, world_max_dist, max_models as usize,
+                            &ray, &scene, f32::INFINITY, max_models as usize,
                             node_transforms.as_ref(),
                             excluded_ref,
                             included_ref,
