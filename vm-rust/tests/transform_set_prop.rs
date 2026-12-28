@@ -3,7 +3,7 @@
 use vm_rust::{
     director::lingo::datum::Datum,
     player::{
-        handlers::datum_handlers::transform3d::{Transform3dDatumHandlers, take_dirty_ids},
+        handlers::datum_handlers::transform3d::{Transform3dDatumHandlers, euler_to_matrix, take_dirty_ids},
         reserve_player_mut,
         symbols::{symbol::Symbol, symbol_table::init_symbol_table},
         testing::{TestPlayer, run_test},
@@ -51,6 +51,31 @@ fn indexed_rotation_write_preserves_position_scale_and_marks_transform_dirty() {
                 }
             }
         });
+    });
+}
+
+#[test]
+fn indexed_z_rotation_reads_back_correctly_at_gimbal_lock() {
+    run_test(async {
+        init_symbol_table();
+        let _player = TestPlayer::new();
+        let rotation = Symbol::from_str("rotation");
+        for pitch in [-90.0, 90.0] {
+            let (transform, args) = reserve_player_mut(|p| (
+                p.alloc_datum(Datum::transform3d(euler_to_matrix(0.0, pitch, 30.0))),
+                vec![
+                    p.alloc_datum(Datum::Symbol(rotation)),
+                    p.alloc_datum(Datum::Int(3)),
+                    p.alloc_datum(Datum::Float(45.0)),
+                ],
+            ));
+            Transform3dDatumHandlers::call(&transform, Symbol::from_str("setProp"), &args).unwrap();
+            reserve_player_mut(|p| {
+                let Datum::Vector(angles) = Transform3dDatumHandlers::get_prop(p, &transform, rotation).unwrap() else { panic!("expected vector") };
+                assert!((angles[1] - pitch).abs() < 1e-8, "{angles:?}");
+                assert!((angles[2] - 45.0).abs() < 1e-8, "{angles:?}");
+            });
+        }
     });
 }
 

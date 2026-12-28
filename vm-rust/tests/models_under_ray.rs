@@ -4,18 +4,24 @@ use std::{collections::VecDeque, rc::Rc};
 
 use vm_rust::{
     director::{
-        chunks::w3d::types::{ClodDecodedMesh, W3dNode, W3dNodeType, W3dScene},
+        chunks::w3d::types::{
+            ClodDecodedMesh, W3dKeyframe, W3dMotion, W3dMotionTrack, W3dNode, W3dNodeType,
+            W3dRawMesh, W3dScene,
+        },
         enums::Shockwave3dInfo,
         lingo::datum::{Datum, DatumType, Shockwave3dObjectRef},
     },
     player::{
         cast_lib::{CastLib, CastLibState, cast_member_ref},
-        cast_member::{CastMember, CastMemberType, Shockwave3dMember, Shockwave3dRuntimeState},
-        handlers::datum_handlers::cast_member::shockwave3d::Shockwave3dMemberHandlers,
+        cast_member::{BonesPlayerState, CastMember, CastMemberType, Shockwave3dMember, Shockwave3dRuntimeState},
+        datum_ref::DatumRef,
+        handlers::datum_handlers::{
+            cast_member::shockwave3d::Shockwave3dMemberHandlers,
+            shockwave3d_object::Shockwave3dObjectDatumHandlers,
+        },
         reserve_player_mut, reserve_player_ref,
         symbols::{builtin::BuiltInSymbol, symbol::Symbol, symbol_table::init_symbol_table},
         testing::{TestPlayer, run_test},
-        DatumRef,
     },
 };
 
@@ -159,6 +165,17 @@ fn max_distance_admits_large_model_even_when_its_triangle_is_further_away() {
 }
 
 #[test]
+fn max_distance_admits_a_model_when_the_origin_is_outside_its_sphere_but_in_range() {
+    run_test(async {
+        let (_player, member) = setup(13.5, [0.0; 3]);
+        let origin = [0.0, 0.0, 20.0];
+        let direction = [0.0, 0.0, -1.0];
+        assert_eq!(hit_distance(&cast_ray(&member, origin, direction, Some(0.5), false)), None);
+        assert_eq!(hit_distance(&cast_ray(&member, origin, direction, Some(2.0), false)), Some(20.0));
+    });
+}
+
+#[test]
 fn max_distance_rejects_a_model_whose_bounding_sphere_is_out_of_range() {
     run_test(async {
         let (_player, member) = setup(1.0, [0.0; 3]);
@@ -168,6 +185,78 @@ fn max_distance_rejects_a_model_whose_bounding_sphere_is_out_of_range() {
         }
         let hit = cast_ray(&member, [0.0, 0.0, 20.0], [0.0, 0.0, -1.0], None, false);
         assert_eq!(hit_distance(&hit), Some(20.0));
+    });
+}
+
+#[test]
+fn max_distance_includes_later_raw_meshes_with_or_without_clod_geometry() {
+    run_test(async {
+        for keep_clod in [false, true] {
+            let (_player, member) = setup(1.0, [0.0; 3]);
+            reserve_player_mut(|p| {
+                let member = p.movie.cast_manager.find_mut_member_by_ref(&cast_member_ref(1, 1)).unwrap();
+                let world = member.member_type.as_shockwave3d_mut().unwrap();
+                let scene = Rc::make_mut(world.parsed_scene.as_mut().unwrap());
+                let name = Symbol::from_str("track");
+                let mut clod = scene.clod_meshes.remove(&name).unwrap();
+                let mesh = &clod[0];
+                for (chain_index, offset) in [(0, 50.0), (1, 0.0)] {
+                    scene.raw_meshes.push(W3dRawMesh {
+                        name,
+                        chain_index,
+                        positions: mesh.positions.iter().map(|[x, y, z]| [x + offset, *y, *z]).collect(),
+                        normals: Vec::new(),
+                        tex_coords: Vec::new(),
+                        vertex_colors: Vec::new(),
+                        faces: mesh.faces.clone(),
+                    });
+                }
+                if keep_clod {
+                    for position in &mut clod[0].positions {
+                        position[0] += 75.0;
+                    }
+                    scene.clod_meshes.insert(name, clod);
+                }
+            });
+            let hit = cast_ray(&member, [0.0, 0.0, 2.0], [0.0, 0.0, -1.0], Some(0.5), false);
+            assert_eq!(hit_distance(&hit), Some(2.0));
+        }
+    });
+}
+
+#[test]
+fn reading_an_animated_models_transform_does_not_move_its_raycast_target() {
+    run_test(async {
+        let (_player, member) = setup(1.0, [5.0, 0.0, 10.0]);
+        let model = reserve_player_mut(|p| {
+            let name = Symbol::from_str("track");
+            let motion = Symbol::from_str("track_motion");
+            let member = p.movie.cast_manager.find_mut_member_by_ref(&cast_member_ref(1, 1)).unwrap();
+            let world = member.member_type.as_shockwave3d_mut().unwrap();
+            Rc::make_mut(world.parsed_scene.as_mut().unwrap()).motions.push(W3dMotion {
+                name: motion,
+                tracks: vec![W3dMotionTrack {
+                    bone_name: name,
+                    keyframes: vec![W3dKeyframe { pos_x: 20.0, scale_x: 2.0, ..Default::default() }],
+                }],
+            });
+            world.runtime_state.bones_players.insert(name, BonesPlayerState {
+                animation_playing: true,
+                current_motion: Some(motion),
+                ..Default::default()
+            });
+            p.alloc_datum(Datum::Shockwave3dObjectRef(Shockwave3dObjectRef {
+                cast_lib: 1,
+                cast_member: 1,
+                object_type: BuiltInSymbol::Model,
+                name,
+            }))
+        });
+        let origin = [30.0, 0.0, 12.0];
+        let direction = [0.0, 0.0, -1.0];
+        assert_eq!(hit_distance(&cast_ray(&member, origin, direction, Some(1.0), false)), Some(2.0));
+        Shockwave3dObjectDatumHandlers::get_prop(&model, "transform").unwrap();
+        assert_eq!(hit_distance(&cast_ray(&member, origin, direction, Some(1.0), false)), Some(2.0));
     });
 }
 
