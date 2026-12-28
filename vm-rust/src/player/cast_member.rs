@@ -1347,6 +1347,13 @@ impl Default for BonesPlayerState {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ModelBoundingSphereCacheEntry {
+    pub center: [f64; 3],
+    pub radius: f64,
+    pub transforms: Vec<(Symbol, [f32; 16])>,
+}
+
 /// Mutable runtime state for a Shockwave 3D member (animation, transforms, etc.)
 #[derive(Clone, Debug, Default)]
 pub struct Shockwave3dRuntimeState {
@@ -1382,6 +1389,8 @@ pub struct Shockwave3dRuntimeState {
     /// Persistent Transform3d DatumRefs per node — returned by .transform getter
     /// so that chained mutations (model.transform.position = v) persist
     pub node_transform_datums: std::collections::HashMap<Symbol, crate::player::DatumRef>,
+    pub raycast_bounds_scene: std::rc::Weak<crate::director::chunks::w3d::types::W3dScene>,
+    pub raycast_bounds: HashMap<Symbol, ModelBoundingSphereCacheEntry>,
     /// Director-friendly Euler readback hints for nodes oriented via pointAt().
     pub node_rotation_hints: std::collections::HashMap<Symbol, [f64; 3]>,
     /// Visibility overrides for nodes: 0=#none, 1=#front, 2=#back, 3=#both
