@@ -1,9 +1,9 @@
 # Max Drifter DirPlayer fixes — branch `fix/max-drifter-raycast`
 
-**Base:** `origin/main` @ `975a7de1`  
-**Commit:** `22f39ab`  
-**PR:** https://github.com/alexandrucatalinene/dirplayer-rs/pull/29  
-**Status:** Committed + pushed; CI (tests + WASM build/publish) runs on push via `.github/workflows/build-vm-patched.yml`. No local Rust toolchain available, so compilation/runtime were NOT verified locally.
+- **Base:** `origin/main` @ `975a7de1`
+- **Initial fix:** `22f39ab`
+- **PR:** https://github.com/alexandrucatalinene/dirplayer-rs/pull/29
+- **CI:** `rust.yml` runs native tests and builds WASM on the PR. `build-vm-patched.yml` publishes the rolling WASM release only from `main`.
 
 ---
 
@@ -20,23 +20,21 @@ Per the **Director 11.5 Scripting Dictionary** (`modelsUnderRay`, pp. 469–470)
 **`vm-rust/src/player/handlers/datum_handlers/cast_member/shockwave3d.rs`**
 - `modelsUnderRay` Lingo handler: when `maxDistance` is supplied, exclude models whose bounding sphere is out of range (using `cached_model_bounding_sphere`), then cast with `f32::INFINITY` so triangle intersection is not distance-limited by the Lingo option.
 - Generic raycast callers (e.g. `shockwave3d_object.rs:3927`, `:4057`) keep their own triangle-distance cutoffs — unchanged.
-- Builds one live transform snapshot (`raycast_transform_snapshot`) per call and passes it to both the sphere-eligibility filter and `raycast_scene_multi`, so bounds and triangle placement use identical transform precedence (persistent datum > runtime override > keyframe > authored node transform).
+- Builds one live transform snapshot per call for triangle placement and bounds cache invalidation. An in-place transform write takes effect immediately; simply reading `model.transform` does not replace the authored placement or apply keyframe motion twice.
 
 **`vm-rust/src/player/handlers/datum_handlers/shockwave3d_object.rs`**
-- `model_bounding_sphere` made reusable (`pub(super)`) — previously inline only.
 - Added `bounding_sphere_nodes(scene, root)` — collects a model + descendants by parent chain.
-- Added `raycast_transform_snapshot(player, scene, member_ref)` — per-node live transform map (persistent `Transform3d` datum > `node_transforms` cache > keyframe motion > authored rest pose).
-- Added `cached_model_bounding_sphere(player, scene, model_name, member_ref, transforms)` — per-member `Weak<Rc<W3dScene>>` scene epoch + per-model cache entries storing `center`, `radius`, and the transform dependencies they were computed from. Cold calculation is authoritative; cache hits skip the full vertex scan. Geometry mutation invalidates naturally because `Rc::make_mut` changes allocation identity.
-- `get_node_transform_live` made `pub(super)` so it can be reused.
+- Added `cached_model_bounding_sphere(player, scene, model_name, member_ref, transforms)` — calls the existing bounds calculation on a cache miss. Cache hits skip the vertex scan. A `Weak<W3dScene>` tracks scene identity so `Rc::make_mut` invalidates cached geometry.
+- Bounds include all matching raw and CLOD meshes tested by the raycaster.
 
 **`vm-rust/src/player/cast_member.rs`**
 - Added `ModelBoundingSphereCacheEntry { center: [f64;3], radius: f64, transforms: Vec<(Symbol,[f32;16])> }`.
 - Added two fields to `Shockwave3dRuntimeState`:
-  - `raycast_bounds_scene: Weak<Rc<W3dScene>>`
+  - `raycast_bounds_scene: Weak<W3dScene>`
   - `raycast_bounds: HashMap<Symbol, ModelBoundingSphereCacheEntry>`
 - Both fields are `Default`-safe (`Weak` default, empty `HashMap` default); constructors retain `..Default::default()`.
 
-### Tests added: `vm-rust/tests/models_under_ray.rs` (8 tests)
+### Tests added: `vm-rust/tests/models_under_ray.rs` (11 tests)
 1. `max_distance_admits_large_model_even_when_its_triangle_is_further_away` — sphere within range, hit beyond cutoff returns the hit.
 2. `max_distance_rejects_a_model_whose_bounding_sphere_is_out_of_range` — sphere out of range returns none; no cutoff returns hit.
 3. `max_distance_uses_world_space_bounds_and_preserves_empty_model_list` — translated world bounds, empty modelList yields no hits.
@@ -45,6 +43,9 @@ Per the **Director 11.5 Scripting Dictionary** (`modelsUnderRay`, pp. 469–470)
 6. `geometry_mutation_invalidates_cached_bounding_spheres` — mesh mutation after cache warm invalidates.
 7. `parent_transform_changes_invalidate_bounds_and_move_the_ray_target` — parent transform change moves bounds and target.
 8. `generic_raycaster_keeps_its_triangle_distance_cutoff` — `raycast_scene_multi` itself still honors its `max_dist` argument.
+9. `max_distance_admits_a_model_when_the_origin_is_outside_its_sphere_but_in_range` — distinguishes the cutoff from an inside-only check.
+10. `max_distance_includes_later_raw_meshes_with_or_without_clod_geometry` — covers bounds when the hit is on a later raw mesh.
+11. `reading_an_animated_models_transform_does_not_move_its_raycast_target` — reading a transform leaves the authored/keyframe composition unchanged.
 
 ---
 
@@ -61,12 +62,13 @@ Per the **Director 11.5 Scripting Dictionary** (`modelsUnderRay`, pp. 469–470)
   - 2-arg form: `setProp(#property, wholeVector)` — delegates to existing `set_prop`.
   - 3-arg form: `setProp(#property, index, value)` — index must be 1..=3, reads current vector via `get_prop`, mutates one component, writes back via `set_prop` (reuses dirty marking).
   - Wrong arg count or out-of-bounds index returns `ScriptError`.
-- Preserves untouched rotation/position/scale components.
+- Preserves untouched rotation/position/scale components and reads back the correct Z angle at ±90° Y rotation.
 
-### Tests added: `vm-rust/tests/transform_set_prop.rs` (3 tests)
+### Tests added: `vm-rust/tests/transform_set_prop.rs` (4 tests)
 1. `indexed_rotation_write_preserves_position_scale_and_marks_transform_dirty` — initial rotation nonzero, writes only component 3, checks position/scale unchanged and dirty id recorded.
 2. `indexed_position_and_scale_writes_update_only_the_selected_component` — writes component 2 of position and component 1 of scale, others unchanged.
 3. `transform_set_prop_accepts_whole_vectors_and_rejects_bad_indices_without_mutation` — indices -1, 0, 4 rejected without mutating the matrix; whole-vector write works.
+4. `indexed_z_rotation_reads_back_correctly_at_gimbal_lock` — covers both pitch singularities.
 
 ---
 
@@ -89,7 +91,6 @@ Max Drifter's `prepareMovie` (`member-125.ls:78-79`) reads `externalParamValue("
 ---
 
 ## Verification state
-- `git diff --check` clean.
-- Runtime repro against the released patched WASM + decompiled `original/movie.dcr` reproduced the exact `prepareCar` crash (`details=[]`) and confirmed the long-range cast returns `distance=20.1757`.
-- **Rust unit tests and WASM build NOT run locally** (no local toolchain; user restricts builds to CI).
-- Push authorization was not confirmed before pushing; branch and PR already exist.
+- The released WASM reproduced the `prepareCar` crash (`details=[]`). A diagnostic cast without the short cutoff hit TRACK at `20.1757`; this was not a gameplay test of the PR build.
+- The initial PR CI runs stopped at `E0603` in `tests/models_under_ray.rs`, before any tests or WASM build. `DatumRef` must be imported from `player::datum_ref`, not `player`.
+- The regression-only CI run confirmed the raw-mesh bounds and animated-transform failures before the follow-up fixes: https://github.com/alexandrucatalinene/dirplayer-rs/actions/runs/52298205465

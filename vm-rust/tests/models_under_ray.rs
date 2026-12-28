@@ -18,6 +18,7 @@ use vm_rust::{
         handlers::datum_handlers::{
             cast_member::shockwave3d::Shockwave3dMemberHandlers,
             shockwave3d_object::Shockwave3dObjectDatumHandlers,
+            transform3d::Transform3dDatumHandlers,
         },
         reserve_player_mut, reserve_player_ref,
         symbols::{builtin::BuiltInSymbol, symbol::Symbol, symbol_table::init_symbol_table},
@@ -297,10 +298,9 @@ fn immediate_persistent_transform_write_updates_bounds_and_triangle_placement() 
         let hit = cast_ray(&member, [0.0, 0.0, 20.0], [0.0, 0.0, -1.0], Some(2.0), false);
         assert_eq!(hit_distance(&hit), Some(20.0));
         reserve_player_mut(|p| {
-            let mut transform = IDENTITY.map(|value| value as f64);
-            transform[12] = 1000.0;
-            transform[14] = 10.0;
-            let datum = p.alloc_datum(Datum::transform3d(transform));
+            let datum = p.alloc_datum(Datum::transform3d(IDENTITY.map(f64::from)));
+            let position = p.alloc_datum(Datum::Vector([1000.0, 0.0, 10.0]));
+            Transform3dDatumHandlers::set_prop(p, &datum, Symbol::from_str("position"), &position).unwrap();
             let member = p.movie.cast_manager.find_mut_member_by_ref(&cast_member_ref(1, 1)).unwrap();
             let CastMemberType::Shockwave3d(world) = &mut member.member_type else { panic!("expected world") };
             world.runtime_state.node_transform_datums.insert(Symbol::from_str("track"), datum);
@@ -351,9 +351,9 @@ fn parent_transform_changes_invalidate_bounds_and_move_the_ray_target() {
         reserve_player_mut(|p| {
             let mut transform = IDENTITY.map(|value| value as f64);
             transform[0] = 2.0;
-            transform[12] = 1000.0;
-            transform[14] = 10.0;
             let datum = p.alloc_datum(Datum::transform3d(transform));
+            let position = p.alloc_datum(Datum::Vector([1000.0, 0.0, 10.0]));
+            Transform3dDatumHandlers::set_prop(p, &datum, Symbol::from_str("position"), &position).unwrap();
             let member = p.movie.cast_manager.find_mut_member_by_ref(&cast_member_ref(1, 1)).unwrap();
             let CastMemberType::Shockwave3d(world) = &mut member.member_type else { panic!("expected world") };
             world.runtime_state.node_transform_datums.insert(Symbol::from_str("parent"), datum);

@@ -15,6 +15,10 @@ pub fn mark_transform_dirty(datum_ref: &crate::player::DatumRef) {
     DIRTY_TRANSFORM_IDS.with(|d| d.borrow_mut().insert(datum_ref.unwrap()));
 }
 
+pub(super) fn is_transform_dirty(datum_ref: &crate::player::DatumRef) -> bool {
+    DIRTY_TRANSFORM_IDS.with(|ids| ids.borrow().contains(&datum_ref.unwrap()))
+}
+
 pub fn take_dirty_ids() -> HashSet<usize> {
     DIRTY_TRANSFORM_IDS.with(|d| std::mem::take(&mut *d.borrow_mut()))
 }
@@ -710,7 +714,7 @@ fn matrix_to_euler(m: &[f64; 16]) -> (f64, f64, f64) {
         rz = (n[1] / cy).atan2(n[0] / cy);
     } else {
         rx = 0.0;
-        rz = n[4].atan2(n[5]);
+        rz = (-n[4]).atan2(n[5]);
     }
 
     (rx.to_degrees(), ry.to_degrees(), rz.to_degrees())

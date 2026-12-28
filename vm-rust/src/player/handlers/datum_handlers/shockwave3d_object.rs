@@ -7787,11 +7787,7 @@ pub(super) fn raycast_transform_snapshot(
     };
     scene.nodes.iter().map(|node| {
         let motion = keyframe_motion_matrix(w3d, node.name);
-        let placement = w3d.runtime_state.node_transform_datums.get(&node.name)
-            .and_then(|datum| match player.get_datum(datum) {
-                Datum::Transform3d(matrix) => Some((**matrix).map(|value| value as f32)),
-                _ => None,
-            })
+        let placement = pending_node_transform(player, w3d, node.name)
             .or_else(|| w3d.runtime_state.node_transforms.get(&node.name).copied());
         let transform = match (placement, motion) {
             (Some(placement), Some(motion)) => mat4_mul_f32(&placement, &motion),
@@ -7883,10 +7879,8 @@ fn model_bounding_sphere(
                     local.extend_from_slice(&mesh.positions);
                 }
             }
-            if local.is_empty() {
-                if let Some(raw) = scene.raw_meshes.iter().find(|m| m.name.eq_ignore_ascii_case(&key.as_str())) {
-                    local.extend_from_slice(&raw.positions);
-                }
+            for raw in scene.raw_meshes.iter().filter(|mesh| mesh.name == key) {
+                local.extend_from_slice(&raw.positions);
             }
         }
         // No geometry: contribute the node's own origin so groups/lights still
@@ -7931,28 +7925,33 @@ fn model_bounding_sphere(
     (center, radius_sq.sqrt())
 }
 
+fn pending_node_transform(
+    player: &crate::player::DirPlayer,
+    w3d: &crate::player::cast_member::Shockwave3dMember,
+    node_name: Symbol,
+) -> Option<[f32; 16]> {
+    let datum = w3d.runtime_state.node_transform_datums.get(&node_name)?;
+    if !super::transform3d::is_transform_dirty(datum) {
+        return None;
+    }
+    match player.get_datum(datum) {
+        Datum::Transform3d(matrix) => Some((**matrix).map(|value| value as f32)),
+        _ => None,
+    }
+}
+
 fn get_node_transform_live(
     player: &crate::player::DirPlayer,
     member_ref: &crate::player::cast_lib::CastMemberRef,
     node_name: Symbol,
 ) -> [f32; 16] {
-    let dr_opt = player.movie.cast_manager.find_member_by_ref(member_ref)
-        .and_then(|m| m.member_type.as_shockwave3d())
-        .and_then(|w3d| {
-            w3d.runtime_state.node_transform_datums.get(&node_name).cloned()
-        });
-    if let Some(dr) = dr_opt {
-        if let Datum::Transform3d(m) = player.get_datum(&dr) {
-            let mut out = [0.0f32; 16];
-            for i in 0..16 { out[i] = m[i] as f32; }
-            // The persistent datum is the script's placement; a playing keyframePlayer
-            // still applies on top of it, same as get_node_transform's override branch.
-            let motion = player.movie.cast_manager.find_member_by_ref(member_ref)
-                .and_then(|m| m.member_type.as_shockwave3d())
-                .and_then(|w3d| keyframe_motion_matrix(w3d, node_name));
-            return match motion {
-                Some(km) => mat4_mul_f32(&out, &km),
-                None => out,
+    if let Some(w3d) = player.movie.cast_manager.find_member_by_ref(member_ref)
+        .and_then(|member| member.member_type.as_shockwave3d())
+    {
+        if let Some(placement) = pending_node_transform(player, w3d, node_name) {
+            return match keyframe_motion_matrix(w3d, node_name) {
+                Some(motion) => mat4_mul_f32(&placement, &motion),
+                None => placement,
             };
         }
     }
@@ -8186,8 +8185,15 @@ fn get_persistent_node_transform(
         return datum_ref;
     }
 
-    // Create new persistent datum from current transform
-    let m = get_node_transform(player, member_ref, key);
+    let m = player.movie.cast_manager.find_member_by_ref(member_ref)
+        .and_then(|member| member.member_type.as_shockwave3d())
+        .and_then(|w3d| {
+            w3d.runtime_state.node_transforms.get(&key).copied().or_else(|| {
+                w3d.parsed_scene.as_ref()?.nodes.iter().find(|node| node.name == key)
+                    .map(|node| node.transform)
+            })
+        })
+        .unwrap_or(IDENTITY);
     let m64: [f64; 16] = m.map(|v| v as f64);
     let datum_ref = player.alloc_datum(Datum::transform3d(m64));
 
