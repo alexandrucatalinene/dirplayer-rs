@@ -30,6 +30,8 @@ interface FlashInstance {
   bridgeId: string | null; // Set when this instance is driven by the main-world bridge
   container: HTMLDivElement;
   canvas: HTMLCanvasElement | null;
+  lastMouseX?: number;
+  lastMouseY?: number;
   width: number;   // current render (canvas) width in px; tracked by setFlashSize
   height: number;
   nativeW: number; // SWF native stage size (detail floor for resizes); 0 if unknown
@@ -413,6 +415,7 @@ function dispatchMouseEvent(
   localY: number,
   spriteW?: number,
   spriteH?: number,
+  refreshCursor = false,
 ): boolean {
   const inst = instances.get(instanceKey(spriteNum));
   if (!inst) {
@@ -439,24 +442,52 @@ function dispatchMouseEvent(
     }
   }
 
-  // Bridge mode (MV3 extension): dirplayer_dispatchPointer lives on the
-  // main-world player element, invisible on the isolated-world stub. Forward it
-  // through the bridge — fire-and-forget (a click's "handled" return isn't
-  // consumed synchronously). Without this, Director-side clicks never reach the
-  // offscreen Ruffle preloader, so DGS's "Play" button never flips `playGame`.
-  if (inst.bridgeId) {
-    void bridgeCallMethod(inst.bridgeId, 'dirplayer_dispatchPointer', [type, canvasX, canvasY]);
-    return true;
-  }
-
-  const player = inst.rufflePlayer as
-    | { dirplayer_dispatchPointer?: (t: string, x: number, y: number) => boolean }
-    | undefined;
-  if (typeof player?.dirplayer_dispatchPointer !== 'function') {
+  if (refreshCursor && canvasX === inst.lastMouseX && canvasY === inst.lastMouseY) {
     return false;
   }
-  const handled = !!player.dirplayer_dispatchPointer(type, canvasX, canvasY);
+
+  // Cursor reads must refresh the main-world player before sampling its canvas.
+  let handled: boolean;
+  if (inst.bridgeId) {
+    const args = [type, canvasX, canvasY];
+    if (refreshCursor) {
+      const result = bridgeCallMethodSync(inst.bridgeId, 'dirplayer_dispatchPointer', args);
+      if (typeof result !== 'boolean') {
+        return false;
+      }
+      handled = result;
+    } else {
+      void bridgeCallMethod(inst.bridgeId, 'dirplayer_dispatchPointer', args);
+      handled = true;
+    }
+  } else {
+    const player = inst.rufflePlayer as
+      | { dirplayer_dispatchPointer?: (t: string, x: number, y: number) => boolean }
+      | undefined;
+    if (typeof player?.dirplayer_dispatchPointer !== 'function') {
+      return false;
+    }
+    handled = player.dirplayer_dispatchPointer(type, canvasX, canvasY);
+  }
+  if (type === 'move') {
+    inst.lastMouseX = canvasX;
+    inst.lastMouseY = canvasY;
+  }
   return handled;
+}
+
+function getFlashCursor(spriteNum: number, x: number, y: number, width: number, height: number): string | null {
+  const canvas = instances.get(instanceKey(spriteNum))?.canvas;
+  if (!canvas) {
+    return null;
+  }
+  try {
+    dispatchMouseEvent(spriteNum, 'move', x, y, width, height, true);
+    return canvas.style.cursor;
+  } catch (e) {
+    console.warn('[Flash] getFlashCursor error:', e);
+    return null;
+  }
 }
 
 /**
@@ -1899,6 +1930,7 @@ function hitTest(spriteNum: number, localX: number, localY: number): number {
     }
   }
 
+  inst.lastMouseX = inst.lastMouseY = undefined;
   // Bridge mode: dirplayer_hitTest lives on the main-world player; call it
   // synchronously (the classification 0–3 must return to Lingo inline).
   if (inst.bridgeId) {
@@ -2091,6 +2123,7 @@ export function initFlashBridge(): void {
   win.dirplayer_ruffleCallFrame = callFrame;
   win.dirplayer_ruffleFindLabel = findLabel;
   win.dirplayer_ruffleHitTest = hitTest;
+  win.dirplayer_ruffleGetCursor = getFlashCursor;
   win.dirplayer_ruffleGetFlashProperty = getFlashProperty;
   win.dirplayer_ruffleSetFlashProperty = setFlashProperty;
   win.dirplayer_ruffleTellTarget = tellTarget;

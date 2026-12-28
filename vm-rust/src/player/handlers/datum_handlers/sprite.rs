@@ -117,6 +117,9 @@ extern "C" {
     /// 1 = #normal, 2 = #button, 3 = #editText (Director Flash hitTest values).
     #[wasm_bindgen(js_name = "dirplayer_ruffleHitTest")]
     fn ruffle_hit_test(sprite_num: i32, x: f64, y: f64) -> i32;
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = "dirplayer_ruffleGetCursor", catch)]
+    fn ruffle_get_cursor(sprite_num: i32, x: i32, y: i32, width: i32, height: i32) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = "dirplayer_ruffleGetFlashProperty", catch)]
     fn ruffle_get_flash_property(sprite_num: i32, target: &str, prop_num: i32) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = "dirplayer_ruffleSetFlashProperty")]
@@ -127,12 +130,41 @@ extern "C" {
     fn is_flash_instance_ready(sprite_num: i32) -> Result<JsValue, JsValue>;
 }
 
-fn flash_cursor_from_hit(hit: i32) -> i32 {
-    match hit {
-        2 => 2,
-        3 => 4,
-        _ => 1,
+#[cfg(any(test, target_arch = "wasm32"))]
+fn flash_cursor_code(cursor: &str) -> Option<i32> {
+    match cursor {
+        "none" => Some(0),
+        "" | "auto" | "default" => Some(1),
+        "pointer" | "grab" | "grabbing" => Some(2),
+        "crosshair" => Some(3),
+        "text" | "vertical-text" => Some(4),
+        _ => None,
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn get_flash_cursor(sprite_num: i32) -> DatumRef {
+    let Some((x, y, width, height)) = reserve_player_ref(|player| {
+        let sprite = player.movie.score.get_sprite(sprite_num as i16)?;
+        let member = player.movie.cast_manager.find_member_by_ref(sprite.member.as_ref()?)?;
+        member.member_type.as_flash()?;
+        let rect = get_sprite_rect_in_context(player, sprite_num as i16);
+        Some((
+            player.mouse_loc.0 - rect.0 as i32,
+            player.mouse_loc.1 - rect.1 as i32,
+            rect.2 as i32 - rect.0 as i32,
+            rect.3 as i32 - rect.1 as i32,
+        ))
+    }) else {
+        return DatumRef::Void;
+    };
+    let cursor = ruffle_get_cursor(sprite_num, x, y, width, height)
+        .ok()
+        .and_then(|value| value.as_string())
+        .and_then(|style| flash_cursor_code(&style));
+    cursor.map_or(DatumRef::Void, |code| {
+        reserve_player_mut(|player| player.alloc_datum(Datum::Int(code)))
+    })
 }
 
 pub(in crate::player::handlers) fn get_flash_property(
@@ -145,28 +177,10 @@ pub(in crate::player::handlers) fn get_flash_property(
         other => other.int_value().map(Some),
     })?;
     let Some(prop_num) = prop_num else {
-        let is_flash = reserve_player_ref(|player| {
-            player.movie.score.get_sprite(sprite_num as i16)
-                .and_then(|sprite| sprite.member.as_ref())
-                .and_then(|member| player.movie.cast_manager.find_member_by_ref(member))
-                .is_some_and(|member| matches!(&member.member_type, CastMemberType::Flash(_)))
-        });
-        if !is_flash {
-            return Ok(DatumRef::Void);
-        }
         #[cfg(target_arch = "wasm32")]
-        let hit = {
-            let (x, y) = reserve_player_ref(|player| {
-                let rect = get_sprite_rect_in_context(player, sprite_num as i16);
-                (player.mouse_loc.0 - rect.0 as i32, player.mouse_loc.1 - rect.1 as i32)
-            });
-            ruffle_hit_test(sprite_num, x as f64, y as f64)
-        };
+        return Ok(get_flash_cursor(sprite_num));
         #[cfg(not(target_arch = "wasm32"))]
-        let hit = 0;
-        return reserve_player_mut(|player| {
-            Ok(player.alloc_datum(Datum::Int(flash_cursor_from_hit(hit))))
-        });
+        return Ok(DatumRef::Void);
     };
     match ruffle_get_flash_property(sprite_num, target, prop_num) {
         Ok(value) => {
@@ -181,11 +195,17 @@ pub(in crate::player::handlers) fn get_flash_property(
 
 #[cfg(test)]
 mod flash_property_tests {
-    use super::flash_cursor_from_hit;
+    use super::flash_cursor_code;
 
     #[test]
-    fn maps_flash_hit_classes_to_director_cursor_codes() {
-        assert_eq!([0, 1, 2, 3].map(flash_cursor_from_hit), [1, 1, 2, 4]);
+    fn maps_resolved_flash_cursor_styles_to_director_codes() {
+        for (style, code) in [
+            ("none", 0), ("auto", 1), ("", 1), ("default", 1), ("pointer", 2),
+            ("grab", 2), ("grabbing", 2), ("crosshair", 3), ("text", 4), ("vertical-text", 4),
+        ] {
+            assert_eq!(flash_cursor_code(style), Some(code), "{style}");
+        }
+        assert_eq!(flash_cursor_code("wait"), None);
     }
 }
 
