@@ -86,6 +86,23 @@ fn stale_spherical_support_is_discarded_when_a_hull_becomes_driven() {
 }
 
 #[test]
+fn a_contact_is_not_reported_again_after_the_chassis_moves_away() {
+    let mut state = chassis_on_track(true, 0.44);
+    state.rigid_bodies[1].linear_velocity[2] = -12.0;
+    step_native(&mut state, 0.0254, 1);
+    assert!(!state.collision_list_cache.is_empty());
+
+    state.rigid_bodies[1].position[2] = 10.0;
+    step_native(&mut state, 0.0254, 5);
+    assert!(state.collision_list_cache.is_empty());
+
+    state.rigid_bodies[1].position[2] = 0.44;
+    state.rigid_bodies[1].linear_velocity[2] = -12.0;
+    step_native(&mut state, 0.0254, 5);
+    assert!(!state.collision_list_cache.is_empty());
+}
+
+#[test]
 fn resting_hull_does_not_shorten_the_step_for_a_free_body() {
     let mut state = chassis_on_track(false, 0.45);
     let mut free = HavokRigidBody::new_movable(BuiltInSymbol::RigidBody.into(), 1.0, false);
