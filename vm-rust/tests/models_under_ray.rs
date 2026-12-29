@@ -4,23 +4,25 @@ use std::{collections::VecDeque, rc::Rc};
 
 use vm_rust::{
     director::{
+        chunks::{handler::{Bytecode, HandlerDef}, script::ScriptChunk},
         chunks::w3d::types::{
             ClodDecodedMesh, W3dKeyframe, W3dMotion, W3dMotionTrack, W3dNode, W3dNodeType,
             W3dRawMesh, W3dScene,
         },
-        enums::Shockwave3dInfo,
-        lingo::datum::{Datum, DatumType, Shockwave3dObjectRef},
+        enums::{ScriptType, Shockwave3dInfo},
+        lingo::{datum::{Datum, DatumType, Shockwave3dObjectRef}, opcode::OpCode},
     },
     player::{
         cast_lib::{CastLib, CastLibState, cast_member_ref},
-        cast_member::{BonesPlayerState, CastMember, CastMemberType, Shockwave3dMember, Shockwave3dRuntimeState},
+        cast_member::{BonesPlayerState, CastMember, CastMemberType, ScriptMember, Shockwave3dMember, Shockwave3dRuntimeState},
         datum_ref::DatumRef,
+        events::tick_w3d_collisions,
         handlers::datum_handlers::{
             cast_member::shockwave3d::Shockwave3dMemberHandlers,
             shockwave3d_object::Shockwave3dObjectDatumHandlers,
             transform3d::Transform3dDatumHandlers,
         },
-        reserve_player_mut, reserve_player_ref,
+        reserve_player_mut, reserve_player_ref, script::Script,
         symbols::{builtin::BuiltInSymbol, symbol::Symbol, symbol_table::init_symbol_table},
         testing::{TestPlayer, run_test},
     },
@@ -34,6 +36,30 @@ const IDENTITY: [f32; 16] = [
 ];
 
 fn setup(half_width: f32, translation: [f32; 3]) -> (TestPlayer, DatumRef) {
+    setup_in_cast(1, half_width, translation)
+}
+
+fn empty_cast(number: u32) -> CastLib {
+    CastLib {
+        name: String::new(),
+        file_name: String::new(),
+        number,
+        is_external: number > 1,
+        state: CastLibState::Loaded,
+        lctx: None,
+        members: Default::default(),
+        scripts: Default::default(),
+        name_symbols: vec![],
+        preload_mode: 0,
+        capital_x: false,
+        dir_version: 0,
+        palette_id_offset: 0,
+        name_index: Default::default(),
+        font_table: Default::default(),
+    }
+}
+
+fn setup_in_cast(cast_number: u32, half_width: f32, translation: [f32; 3]) -> (TestPlayer, DatumRef) {
     init_symbol_table();
     let player = TestPlayer::new();
     let member = reserve_player_mut(|p| {
@@ -85,28 +111,104 @@ fn setup(half_width: f32, translation: [f32; 3]) -> (TestPlayer, DatumRef) {
             text3d_state: None,
             text3d_source: None,
         };
-        let mut cast = CastLib {
-            name: String::new(),
-            file_name: String::new(),
-            number: 1,
-            is_external: false,
-            state: CastLibState::Loaded,
-            lctx: None,
-            members: Default::default(),
-            scripts: Default::default(),
-            name_symbols: vec![],
-            preload_mode: 0,
-            capital_x: false,
-            dir_version: 0,
-            palette_id_offset: 0,
-            name_index: Default::default(),
-            font_table: Default::default(),
-        };
+        let mut cast = empty_cast(cast_number);
         cast.insert_member(1, CastMember::new(1, CastMemberType::Shockwave3d(world)));
-        p.movie.cast_manager.casts = vec![cast];
-        p.alloc_datum(Datum::CastMember(cast_member_ref(1, 1)))
+        p.movie.cast_manager.casts = (1..cast_number).map(empty_cast).chain([cast]).collect();
+        p.alloc_datum(Datum::CastMember(cast_member_ref(cast_number as i32, 1)))
     });
     (player, member)
+}
+
+#[test]
+fn collision_callback_passes_the_explicit_target_then_the_collision_details() {
+    run_test(async {
+        for (cast_number, first_param, script_type) in [
+            (1, "me", ScriptType::Movie),
+            (1, "me", ScriptType::Parent),
+            (1, "source", ScriptType::Parent),
+            (2, "me", ScriptType::Parent),
+        ] {
+            let (_player, _) = setup_in_cast(cast_number, 1.0, [0.0; 3]);
+            let target = cast_member_ref(cast_number as i32, 2);
+            let track = Symbol::from_str("track");
+            let obstacle = Symbol::from_str("obstacle");
+            let handler = Symbol::from_str("collision");
+            let received_target = Symbol::from_str("receivedTarget");
+            let received_details = Symbol::from_str("receivedDetails");
+            let model_a = Symbol::from_str("modelA");
+            let model_b = Symbol::from_str("modelB");
+            reserve_player_mut(|p| {
+                let cast = p.movie.cast_manager.get_cast_mut(cast_number);
+                cast.capital_x = true;
+                cast.name_symbols = vec![
+                    handler, Symbol::from_str(first_param), Symbol::from_str("collisionDetails"),
+                    received_target, received_details,
+                ];
+                let handler_def = HandlerDef {
+                    name_id: 0,
+                    bytecode_array: vec![
+                        Bytecode::new(OpCode::GetParam, 0, 0),
+                        Bytecode::new(OpCode::SetGlobal, 3, 2),
+                        Bytecode::new(OpCode::GetParam, 1, 4),
+                        Bytecode::new(OpCode::SetGlobal, 4, 6),
+                        Bytecode::new(OpCode::Ret, 0, 8),
+                    ],
+                    bytecode_index_map: Default::default(),
+                    argument_name_ids: vec![1, 2],
+                    local_name_ids: vec![],
+                    global_name_ids: vec![3, 4],
+                    compiled_ir: Default::default(),
+                };
+                cast.scripts.insert(2, Rc::new(Script {
+                    member_ref: target.clone(),
+                    name: "Callbacks".into(),
+                    chunk: ScriptChunk {
+                        script_number: 1,
+                        literals: vec![],
+                        handlers: vec![],
+                        property_name_ids: vec![],
+                        property_defaults: Default::default(),
+                    },
+                    script_type,
+                    handlers: [(handler, Rc::new(handler_def))].into_iter().collect(),
+                    handler_names_raw: vec!["collision".into()],
+                    handler_names: vec![handler],
+                    properties: Default::default(),
+                }));
+                cast.insert_member(2, CastMember::new(2, CastMemberType::Script(ScriptMember {
+                    script_id: 1,
+                    script_type,
+                    name: "Callbacks".into(),
+                })));
+                let world = cast.find_mut_member_by_number(1).unwrap().member_type
+                    .as_shockwave3d_mut().unwrap();
+                let scene = Rc::make_mut(world.parsed_scene.as_mut().unwrap());
+                let mut node = scene.nodes[0].clone();
+                node.name = obstacle;
+                scene.nodes.push(node);
+                world.runtime_state.collision_modifiers.entry(obstacle).or_default();
+                let modifier = world.runtime_state.collision_modifiers.entry(track).or_default();
+                modifier.callback_handler = Some(handler.to_string());
+                modifier.callback_target = Some(Datum::CastMember(target.clone()));
+            });
+
+            tick_w3d_collisions().await;
+
+            reserve_player_ref(|p| {
+                assert!(matches!(p.get_global(received_target), Some(Datum::CastMember(actual)) if *actual == target));
+                let Some(Datum::PropList(details, _)) = p.get_global(received_details) else {
+                    panic!("expected collision details as the second argument");
+                };
+                for (key, name) in [(model_a, track), (model_b, obstacle)] {
+                    assert!(details.iter().any(|(k, v)| {
+                        matches!(p.get_datum(k), Datum::Symbol(s) if *s == key)
+                            && matches!(p.get_datum(v), Datum::Shockwave3dObjectRef(model)
+                                if model.name == name && model.cast_lib == cast_number as i32 && model.cast_member == 1)
+                    }));
+                }
+            });
+        }
+    });
 }
 
 fn cast_ray(member: &DatumRef, origin: [f64; 3], direction: [f64; 3], max_distance: Option<f64>, empty_list: bool) -> DatumRef {

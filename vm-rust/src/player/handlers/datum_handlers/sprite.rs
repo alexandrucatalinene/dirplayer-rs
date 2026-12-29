@@ -117,6 +117,9 @@ extern "C" {
     /// 1 = #normal, 2 = #button, 3 = #editText (Director Flash hitTest values).
     #[wasm_bindgen(js_name = "dirplayer_ruffleHitTest")]
     fn ruffle_hit_test(sprite_num: i32, x: f64, y: f64) -> i32;
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = "dirplayer_ruffleGetCursor", catch)]
+    fn ruffle_get_cursor(sprite_num: i32, x: i32, y: i32, width: i32, height: i32) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = "dirplayer_ruffleGetFlashProperty", catch)]
     fn ruffle_get_flash_property(sprite_num: i32, target: &str, prop_num: i32) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = "dirplayer_ruffleSetFlashProperty")]
@@ -125,6 +128,90 @@ extern "C" {
     /// Used to BLOCK a Flash interop call until the SWF is ready (see call_async).
     #[wasm_bindgen(js_name = "dirplayer_isFlashInstanceReady", catch)]
     fn is_flash_instance_ready(sprite_num: i32) -> Result<JsValue, JsValue>;
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn flash_cursor_code(cursor: &str) -> Option<i32> {
+    match cursor {
+        "none" => Some(0),
+        "" | "auto" | "default" => Some(1),
+        "pointer" | "grab" | "grabbing" => Some(2),
+        "crosshair" => Some(3),
+        "text" | "vertical-text" => Some(4),
+        _ => None,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn get_flash_cursor(sprite_num: i32) -> DatumRef {
+    let Some((x, y, width, height)) = reserve_player_ref(|player| {
+        let sprite = player.movie.score.get_sprite(i16::try_from(sprite_num).ok()?)?;
+        let member = player.movie.cast_manager.find_member_by_ref(sprite.member.as_ref()?)?;
+        member.member_type.as_flash()?;
+        let rect = crate::player::score::get_concrete_sprite_rect(player, sprite);
+        let width = rect.right.checked_sub(rect.left)?;
+        let height = rect.bottom.checked_sub(rect.top)?;
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        Some((
+            player.mouse_loc.0.checked_sub(rect.left)?,
+            player.mouse_loc.1.checked_sub(rect.top)?,
+            width,
+            height,
+        ))
+    }) else {
+        return DatumRef::Void;
+    };
+    let cursor = ruffle_get_cursor(sprite_num, x, y, width, height)
+        .ok()
+        .and_then(|value| value.as_string())
+        .and_then(|style| flash_cursor_code(&style));
+    cursor.map_or(DatumRef::Void, |code| {
+        reserve_player_mut(|player| player.alloc_datum(Datum::Int(code)))
+    })
+}
+
+pub(in crate::player::handlers) fn get_flash_property(
+    sprite_num: i32,
+    target: &str,
+    property: &DatumRef,
+) -> Result<DatumRef, ScriptError> {
+    let prop_num = reserve_player_ref(|player| match player.get_datum(property) {
+        Datum::Symbol(name) if *name == BuiltInSymbol::Cursor => Ok(None),
+        other => other.int_value().map(Some),
+    })?;
+    let Some(prop_num) = prop_num else {
+        #[cfg(target_arch = "wasm32")]
+        return Ok(get_flash_cursor(sprite_num));
+        #[cfg(not(target_arch = "wasm32"))]
+        return Ok(DatumRef::Void);
+    };
+    match ruffle_get_flash_property(sprite_num, target, prop_num) {
+        Ok(value) => {
+            if let Some(value) = value.as_string() {
+                return reserve_player_mut(|player| Ok(player.alloc_datum(Datum::String(value))));
+            }
+        }
+        Err(e) => warn!("getFlashProperty error: {:?}", e),
+    }
+    Ok(DatumRef::Void)
+}
+
+#[cfg(test)]
+mod flash_property_tests {
+    use super::flash_cursor_code;
+
+    #[test]
+    fn maps_resolved_flash_cursor_styles_to_director_codes() {
+        for (style, code) in [
+            ("none", 0), ("auto", 1), ("", 1), ("default", 1), ("pointer", 2),
+            ("grab", 2), ("grabbing", 2), ("crosshair", 3), ("text", 4), ("vertical-text", 4),
+        ] {
+            assert_eq!(flash_cursor_code(style), Some(code), "{style}");
+        }
+        assert_eq!(flash_cursor_code("wait"), None);
+    }
 }
 
 /// Yield the frame loop until the sprite's Ruffle instance is ready (loaded +
@@ -1140,17 +1227,7 @@ impl SpriteDatumHandlers {
             "getflashproperty" => {
                 if let Some((sn, _cl, _cm)) = Self::resolve_sprite_flash_member(datum)? {
                     let target = reserve_player_ref(|player| player.get_datum(&args[0]).string_value())?;
-                    let prop_num = reserve_player_ref(|player| player.get_datum(&args[1]).int_value())?;
-                    match ruffle_get_flash_property(sn, &target, prop_num) {
-                        Ok(val) => {
-                            if let Some(s) = val.as_string() {
-                                return reserve_player_mut(|player| {
-                                    Ok(player.alloc_datum(Datum::String(s)))
-                                });
-                            }
-                        }
-                        Err(e) => warn!("sprite.getFlashProperty error: {:?}", e),
-                    }
+                    return get_flash_property(sn, &target, &args[1]);
                 }
                 Ok(DatumRef::Void)
             }

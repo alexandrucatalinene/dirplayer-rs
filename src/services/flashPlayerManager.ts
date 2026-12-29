@@ -30,6 +30,8 @@ interface FlashInstance {
   bridgeId: string | null; // Set when this instance is driven by the main-world bridge
   container: HTMLDivElement;
   canvas: HTMLCanvasElement | null;
+  lastPointerPosition?: { canvas: HTMLCanvasElement; width: number; height: number; x: number; y: number };
+  dispatchingPointer?: boolean;
   width: number;   // current render (canvas) width in px; tracked by setFlashSize
   height: number;
   nativeW: number; // SWF native stage size (detail floor for resizes); 0 if unknown
@@ -439,24 +441,63 @@ function dispatchMouseEvent(
     }
   }
 
-  // Bridge mode (MV3 extension): dirplayer_dispatchPointer lives on the
-  // main-world player element, invisible on the isolated-world stub. Forward it
-  // through the bridge — fire-and-forget (a click's "handled" return isn't
-  // consumed synchronously). Without this, Director-side clicks never reach the
-  // offscreen Ruffle preloader, so DGS's "Play" button never flips `playGame`.
-  if (inst.bridgeId) {
-    void bridgeCallMethod(inst.bridgeId, 'dirplayer_dispatchPointer', [type, canvasX, canvasY]);
-    return true;
+  inst.lastPointerPosition = undefined;
+  if (!inst.bridgeId) {
+    return sendFlashPointer(inst, type, canvasX, canvasY);
+  }
+  void bridgeCallMethod(inst.bridgeId, 'dirplayer_dispatchPointer', [type, canvasX, canvasY])
+    .catch(error => console.warn(`[Flash] Pointer dispatch failed for sprite ${spriteNum}:`, error))
+    .finally(() => { inst.lastPointerPosition = undefined; });
+  return true;
+}
+
+function sendFlashPointer(instance: FlashInstance, type: 'down' | 'up' | 'move' | 'refresh', x: number, y: number): boolean {
+  const previousDispatch = instance.dispatchingPointer;
+  instance.dispatchingPointer = true;
+  try {
+    if (type === 'refresh') {
+      const acknowledged = instance.bridgeId
+        ? bridgeCallMethodSync(instance.bridgeId, 'dirplayer_refreshPointer', [x, y])
+        : instance.rufflePlayer?.dirplayer_refreshPointer?.(x, y);
+      return acknowledged === true;
+    }
+    return instance.rufflePlayer?.dirplayer_dispatchPointer?.(type, x, y) === true;
+  } catch (error) {
+    console.warn(`[Flash] Pointer dispatch failed for sprite ${instance.spriteNum}:`, error);
+    return false;
+  } finally {
+    instance.dispatchingPointer = previousDispatch;
+  }
+}
+
+function getFlashCursor(spriteNum: number, x: number, y: number, width: number, height: number): string | null {
+  const key = instanceKey(spriteNum);
+  const instance = instances.get(key);
+  const canvas = instance?.canvas;
+  if (!instance || !canvas?.isConnected || instance.dispatchingPointer || canvas.width <= 0 || canvas.height <= 0
+    || !Number.isFinite(x) || !Number.isFinite(y)
+    || !Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
+    return null;
   }
 
-  const player = inst.rufflePlayer as
-    | { dirplayer_dispatchPointer?: (t: string, x: number, y: number) => boolean }
-    | undefined;
-  if (typeof player?.dirplayer_dispatchPointer !== 'function') {
-    return false;
+  const { width: canvasWidth, height: canvasHeight } = canvas;
+  const canvasX = (x / width) * canvasWidth;
+  const canvasY = (y / height) * canvasHeight;
+  let position = instance.lastPointerPosition;
+  if (position?.canvas !== canvas || position.width !== canvasWidth || position.height !== canvasHeight
+    || position.x !== canvasX || position.y !== canvasY) {
+    position = { canvas, width: canvasWidth, height: canvasHeight, x: canvasX, y: canvasY };
+    instance.lastPointerPosition = position;
+    if (!sendFlashPointer(instance, 'refresh', canvasX, canvasY)) {
+      instance.lastPointerPosition = undefined;
+      return null;
+    }
   }
-  const handled = !!player.dirplayer_dispatchPointer(type, canvasX, canvasY);
-  return handled;
+  if (instances.get(key) !== instance || instance.canvas !== canvas || !canvas.isConnected
+    || canvas.width !== canvasWidth || canvas.height !== canvasHeight || instance.lastPointerPosition !== position) {
+    return null;
+  }
+  return canvas.style.cursor;
 }
 
 /**
@@ -1899,6 +1940,7 @@ function hitTest(spriteNum: number, localX: number, localY: number): number {
     }
   }
 
+  inst.lastPointerPosition = undefined;
   // Bridge mode: dirplayer_hitTest lives on the main-world player; call it
   // synchronously (the classification 0–3 must return to Lingo inline).
   if (inst.bridgeId) {
@@ -2091,6 +2133,7 @@ export function initFlashBridge(): void {
   win.dirplayer_ruffleCallFrame = callFrame;
   win.dirplayer_ruffleFindLabel = findLabel;
   win.dirplayer_ruffleHitTest = hitTest;
+  win.dirplayer_ruffleGetCursor = getFlashCursor;
   win.dirplayer_ruffleGetFlashProperty = getFlashProperty;
   win.dirplayer_ruffleSetFlashProperty = setFlashProperty;
   win.dirplayer_ruffleTellTarget = tellTarget;

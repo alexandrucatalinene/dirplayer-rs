@@ -12,7 +12,7 @@ use crate::{
 use super::{
     allocator::ScriptInstanceAllocatorTrait,
     cast_lib::CastMemberRef, handlers::datum_handlers::script_instance::ScriptInstanceUtils,
-    player_call_script_handler, player_semaphone, reserve_player_ref,
+    player_call_script_handler, player_call_script_handler_raw_args, player_semaphone, reserve_player_ref,
     script_ref::ScriptInstanceRef, DatumRef, ScriptError, ScriptErrorCode, ScriptReceiver,
     score::ScoreRef,
 };
@@ -451,6 +451,14 @@ pub async fn player_invoke_static_event(
     handler_name: Symbol,
     args: &Vec<DatumRef>,
 ) -> Result<bool, ScriptError> {
+    player_invoke_static_event_with_args(handler_name, args, false).await
+}
+
+async fn player_invoke_static_event_with_args(
+    handler_name: Symbol,
+    args: &Vec<DatumRef>,
+    use_raw_arg_list: bool,
+) -> Result<bool, ScriptError> {
     let active_static_scripts = reserve_player_mut(|player| {
         let frame_script = player
             .movie
@@ -531,10 +539,11 @@ pub async fn player_invoke_static_event(
                 .active_static_event_handlers
                 .push((script_member_ref.clone(), handler_name.to_owned().to_string(), args.clone()));
         });
-        let call_result = player_call_script_handler(
-            receiver,  // Changed from None to receiver
+        let call_result = player_call_script_handler_raw_args(
+            receiver,
             (script_member_ref, handler_name),
-            args
+            args,
+            use_raw_arg_list,
         ).await;
         reserve_player_mut(|player| {
             player.active_static_event_handlers.pop();
@@ -989,7 +998,7 @@ pub async fn tick_w3d_collisions() {
     use std::collections::VecDeque;
 
     struct ColModel {
-        name: String,
+        name: Symbol,
         min: [f32; 3],
         max: [f32; 3],
         immovable: bool,
@@ -1009,6 +1018,33 @@ pub async fn tick_w3d_collisions() {
         target: Option<DatumRef>,
     }
 
+    fn collision_data(
+        player: &mut crate::player::DirPlayer,
+        member: &CastMemberRef,
+        model_a: Symbol,
+        model_b: Symbol,
+        point: [f64; 3],
+    ) -> DatumRef {
+        let model = |name| Datum::Shockwave3dObjectRef(Shockwave3dObjectRef {
+            cast_lib: member.cast_lib,
+            cast_member: member.cast_member,
+            object_type: BuiltInSymbol::Model,
+            name,
+        });
+        let fields = [
+            ("modelA", model(model_a)),
+            ("modelB", model(model_b)),
+            ("pointOfContact", Datum::Vector(point)),
+            ("collisionNormal", Datum::Vector([1.0, 0.0, 0.0])),
+        ];
+        let mut pairs = VecDeque::with_capacity(fields.len());
+        for (name, value) in fields {
+            let key = player.alloc_datum(Datum::Symbol(Symbol::from_str(name)));
+            pairs.push_back((key, player.alloc_datum(value)));
+        }
+        player.alloc_datum(Datum::PropList(pairs, false))
+    }
+
     let fires: Vec<Fire> = reserve_player_mut(|player| {
         // Flush any live transform datums (model.transform.position = ...) into
         // the node_transforms cache so collision reads current positions rather
@@ -1023,11 +1059,15 @@ pub async fn tick_w3d_collisions() {
                 .cast_manager
                 .casts
                 .get(cast_idx)
-                .map(|c| c.members.keys().copied().collect())
+                .map(|cast| {
+                    cast.members.iter().filter_map(|(&number, member)| {
+                        matches!(&member.member_type, CastMemberType::Shockwave3d(_)).then_some(number)
+                    }).collect()
+                })
                 .unwrap_or_default();
             for member_num in member_numbers {
                 let member_ref = CastMemberRef {
-                    cast_lib: cast_idx as i32,
+                    cast_lib: cast_idx as i32 + 1,
                     cast_member: member_num as i32,
                 };
 
@@ -1163,7 +1203,7 @@ pub async fn tick_w3d_collisions() {
                         }
 
                         out.push(ColModel {
-                            name: node.name.clone().to_string(),
+                            name: node.name,
                             min,
                             max,
                             immovable: cmod.immovable,
@@ -1203,34 +1243,7 @@ pub async fn tick_w3d_collisions() {
                         ];
                         for (selfm, otherm) in [(a, b), (b, a)] {
                             let Some(handler) = selfm.handler.clone() else { continue };
-                            // collisionData property list: modelA is the model whose
-                            // callback is firing; the handlers check both modelA and
-                            // modelB, so this is consistent with Director.
-                            let model_a = player.alloc_datum(Datum::Shockwave3dObjectRef(Shockwave3dObjectRef {
-                                cast_lib: member_ref.cast_lib,
-                                cast_member: member_ref.cast_member,
-                                object_type: BuiltInSymbol::Model,
-                                name: Symbol::from_str(&selfm.name.clone()),
-                            }));
-                            let model_b = player.alloc_datum(Datum::Shockwave3dObjectRef(Shockwave3dObjectRef {
-                                cast_lib: member_ref.cast_lib,
-                                cast_member: member_ref.cast_member,
-                                object_type: BuiltInSymbol::Model,
-                                name: Symbol::from_str(&otherm.name.clone()),
-                            }));
-                            let poc = player.alloc_datum(Datum::Vector(mid));
-                            let normal = player.alloc_datum(Datum::Vector([1.0, 0.0, 0.0]));
-                            let k_a = player.alloc_datum(Datum::Symbol(Symbol::from_str(&"modelA".to_string())));
-                            let k_b = player.alloc_datum(Datum::Symbol(Symbol::from_str(&"modelB".to_string())));
-                            let k_poc = player.alloc_datum(Datum::Symbol(Symbol::from_str(&"pointOfContact".to_string())));
-                            let k_n = player.alloc_datum(Datum::Symbol(Symbol::from_str(&"collisionNormal".to_string())));
-                            let pairs: VecDeque<(DatumRef, DatumRef)> = VecDeque::from(vec![
-                                (k_a, model_a),
-                                (k_b, model_b),
-                                (k_poc, poc),
-                                (k_n, normal),
-                            ]);
-                            let data = player.alloc_datum(Datum::PropList(pairs, false));
+                            let data = collision_data(player, &member_ref, selfm.name, otherm.name, mid);
                             let target = selfm.target.clone().map(|t| player.alloc_datum(t));
                             fires.push(Fire {
                                 instance: selfm.instance.clone(),
@@ -1249,31 +1262,7 @@ pub async fn tick_w3d_collisions() {
                         if !collide_any_regs.is_empty() {
                             let (ma, mb) = if a.immovable && !b.immovable { (b, a) } else { (a, b) };
                             for reg in &collide_any_regs {
-                                let model_a = player.alloc_datum(Datum::Shockwave3dObjectRef(Shockwave3dObjectRef {
-                                    cast_lib: member_ref.cast_lib,
-                                    cast_member: member_ref.cast_member,
-                                    object_type: BuiltInSymbol::Model,
-                                    name: Symbol::from_str(&ma.name.clone()),
-                                }));
-                                let model_b = player.alloc_datum(Datum::Shockwave3dObjectRef(Shockwave3dObjectRef {
-                                    cast_lib: member_ref.cast_lib,
-                                    cast_member: member_ref.cast_member,
-                                    object_type: BuiltInSymbol::Model,
-                                    name: Symbol::from_str(&mb.name.clone()),
-                                }));
-                                let poc = player.alloc_datum(Datum::Vector(mid));
-                                let normal = player.alloc_datum(Datum::Vector([1.0, 0.0, 0.0]));
-                                let k_a = player.alloc_datum(Datum::Symbol(Symbol::from_str(&"modelA".to_string())));
-                                let k_b = player.alloc_datum(Datum::Symbol(Symbol::from_str(&"modelB".to_string())));
-                                let k_poc = player.alloc_datum(Datum::Symbol(Symbol::from_str(&"pointOfContact".to_string())));
-                                let k_n = player.alloc_datum(Datum::Symbol(Symbol::from_str(&"collisionNormal".to_string())));
-                                let pairs: VecDeque<(DatumRef, DatumRef)> = VecDeque::from(vec![
-                                    (k_a, model_a),
-                                    (k_b, model_b),
-                                    (k_poc, poc),
-                                    (k_n, normal),
-                                ]);
-                                let data = player.alloc_datum(Datum::PropList(pairs, false));
+                                let data = collision_data(player, &member_ref, ma.name, mb.name, mid);
                                 fires.push(Fire {
                                     instance: reg.instance.clone(),
                                     handler: reg.handler.clone(),
@@ -1292,21 +1281,37 @@ pub async fn tick_w3d_collisions() {
     if fires.is_empty() { return; }
     player_wait_available().await;
     for fire in fires {
-        if let Some(inst) = fire.instance {
-            // Script-instance target: `me` is the instance, collisionData is the
-            // single explicit arg (`on handler me, collisionData`).
-            let _ = player_invoke_event_to_instances(Symbol::from_str(&fire.handler), &vec![fire.data], &vec![inst]).await;
-        } else {
-            // Non-instance target (e.g. `setCollisionCallback(#collision, member("scene"))`):
-            // Director passes the registered object as the handler's FIRST arg and
-            // collisionData as the SECOND (`on collision target, collisionData`).
-            // Without the target, collisionData lands in the first param and the
-            // collisionData param is VOID (Splat's `on collision s, collisionData`).
-            let args = match fire.target {
-                Some(target) => vec![target, fire.data],
-                None => vec![fire.data],
-            };
-            let _ = player_invoke_static_event(Symbol::from_str(&fire.handler), &args).await;
+        if reserve_player_ref(|player| player.pending_movie_init || player.is_script_paused) {
+            break;
+        }
+        let handler = Symbol::from_str(&fire.handler);
+        let result = with_event_scope(async move {
+            if let Some(inst) = fire.instance {
+                player_invoke_event_to_instances(handler, &vec![fire.data], &vec![inst]).await?;
+            } else if let Some(target) = fire.target {
+                let target_handler = reserve_player_ref(|player| {
+                    let member = match player.get_datum(&target) {
+                        Datum::CastMember(member) | Datum::ScriptRef(member) => member,
+                        _ => return None,
+                    };
+                    player.movie.cast_manager.get_script_by_ref(member)?.get_own_handler_ref(handler)
+                });
+                // The registered target is already argument 1, even when named `me`.
+                let args = vec![target, fire.data];
+                if let Some(target_handler) = target_handler {
+                    player_call_script_handler_raw_args(None, target_handler, &args, true).await?;
+                } else {
+                    player_invoke_static_event_with_args(handler, &args, true).await?;
+                }
+            } else {
+                player_invoke_static_event(handler, &vec![fire.data]).await?;
+            }
+            Ok(())
+        }).await;
+        if let Err(error) = result {
+            if error.code != ScriptErrorCode::Abort {
+                warn!("W3D collision callback '{handler}' failed: {}", error.message);
+            }
         }
     }
 }
