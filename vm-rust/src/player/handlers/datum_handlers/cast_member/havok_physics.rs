@@ -1556,6 +1556,7 @@ const MIN_BISECTION_DT: f64 = 0.00001;
 const MAX_BISECTION_RETRIES: usize = 30;
 
 pub fn step_native(state: &mut HavokPhysicsState, time_increment: f64, num_sub_steps: i32) {
+    state.collision_list_cache.clear();
     let n_subs = num_sub_steps.max(1) as usize;
     let sub_dt = time_increment / n_subs as f64;
 
