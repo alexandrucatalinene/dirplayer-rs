@@ -50,9 +50,9 @@ use std::collections::VecDeque;
 use crate::player::symbols::builtin::BuiltInSymbol;
 use crate::player::symbols::symbol::Symbol;
 use crate::{
-    director::lingo::datum::DatumType,
+    director::lingo::datum::{Datum, DatumType},
     player::{
-        format_datum, reserve_player_mut, reserve_player_ref,
+        DirPlayer, format_datum, reserve_player_mut, reserve_player_ref,
         xtra::manager::{
             call_xtra_instance_async_handler, call_xtra_instance_handler,
             has_xtra_instance_async_handler,
@@ -60,6 +60,51 @@ use crate::{
         DatumRef, ScriptError, ScriptErrorCode,
     },
 };
+
+fn set_rigid_body_property(
+    player: &mut DirPlayer,
+    args: &[DatumRef],
+    get: impl FnOnce(&mut DirPlayer, &str) -> Result<DatumRef, ScriptError>,
+    set: impl FnOnce(&mut DirPlayer, &str, Datum) -> Result<(), ScriptError>,
+) -> Result<DatumRef, ScriptError> {
+    let (property, index, value) = match args {
+        [property, value] => (property, None, value),
+        [property, index, value] => (property, Some(index), value),
+        _ => {
+            return Err(ScriptError::new(
+                "rigidBody.setProp expects a property, optional index and value".into(),
+            ));
+        }
+    };
+    let property = player.get_datum(property).string_value()?;
+    let updated = if let Some(index) = index {
+        let index = player.get_datum(index).int_value()?;
+        let offset = usize::try_from(index).ok().and_then(|i| i.checked_sub(1));
+        let out_of_bounds = || {
+            ScriptError::new(format!("Index {index} out of bounds for rigidBody.{property}"))
+        };
+        let offset = offset.ok_or_else(&out_of_bounds)?;
+        let current = get(player, &property)?;
+        match player.get_datum(&current) {
+            Datum::Vector(components) => {
+                let mut components = *components;
+                *components.get_mut(offset).ok_or_else(out_of_bounds)? =
+                    player.get_datum(value).to_float()?;
+                Datum::Vector(components)
+            }
+            Datum::List(kind, items, sorted) => {
+                let mut items = items.clone();
+                *items.get_mut(offset).ok_or_else(out_of_bounds)? = value.clone();
+                Datum::List(kind.clone(), items, *sorted)
+            }
+            _ => return Err(ScriptError::new(format!("Cannot index rigidBody.{property}"))),
+        }
+    } else {
+        player.get_datum(value).clone()
+    };
+    set(player, &property, updated)?;
+    Ok(DatumRef::Void)
+}
 
 pub async fn player_call_datum_handler(
     obj_ref: &DatumRef,

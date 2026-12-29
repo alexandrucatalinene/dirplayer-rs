@@ -734,6 +734,12 @@ impl HavokObjectDatumHandlers {
                 // Do NOT shift rb.position — that would break Lingo readback.
                 Ok(DatumRef::Void)
             }
+            "setProp" | "setprop" => super::set_rigid_body_property(
+                player,
+                args,
+                |player, prop| Self::get_rigid_body_prop(player, member_ref, rb_name, prop),
+                |player, prop, value| Self::set_rigid_body_prop(player, member_ref, rb_name, prop, value),
+            ),
             "getProp" => {
                 let prop = player.get_datum(&args[0]).string_value()?;
                 let result = Self::get_rigid_body_prop(player, member_ref, rb_name, &prop)?;

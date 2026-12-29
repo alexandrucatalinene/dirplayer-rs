@@ -634,6 +634,12 @@ impl PhysXObjectDatumHandlers {
                 }
                 Ok(result)
             },
+            "setProp" => super::set_rigid_body_property(
+                player,
+                args,
+                |player, prop| Self::get_rigid_body_prop(player, member_ref, rb_name, prop),
+                |player, prop, value| Self::set_rigid_body_prop(player, member_ref, rb_name, prop, value),
+            ),
             "setConvexHull" => {
                 // setConvexHull(vertList, faceList)
                 //   vertList = list of vector(x,y,z)

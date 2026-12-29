@@ -1,16 +1,18 @@
 //! Scripted moves must not reuse the contact plane at the previous position.
 #![cfg(not(target_arch = "wasm32"))]
 use vm_rust::{
-    director::lingo::datum::{Datum, DatumType, HavokObjectRef},
+    director::lingo::datum::{Datum, DatumType, HavokObjectRef, PhysXObjectRef},
     player::{
         cast_lib::{CastLib, CastLibState, cast_member_ref},
         cast_member::{
-            CastMemberType, HavokPhysicsMember, HavokPhysicsState, HavokRigidBody, RestingContact,
+            CastMemberType, HavokPhysicsMember, HavokPhysicsState, HavokRigidBody,
+            PhysXPhysicsMember, PhysXRigidBody, RestingContact,
         },
         datum_ref::DatumRef,
         handlers::datum_handlers::{
             cast_member::havok_physics::{CollisionMesh, step_native},
             havok_object::HavokObjectDatumHandlers as Handler,
+            player_call_datum_handler,
         },
         reserve_player_mut, reserve_player_ref,
         symbols::{builtin::BuiltInSymbol, symbol::Symbol, symbol_table::init_symbol_table},
@@ -215,6 +217,114 @@ fn scripted_relocation_wakes_a_sleeping_body() {
             assert!(rb.active);
             assert_eq!(rb.sleep_countdown, 0.5);
             assert!(rb.lingo_disturbed);
+        });
+    });
+}
+
+#[test]
+fn rigid_body_set_prop_replaces_one_component_and_wakes_the_body() {
+    run_test(async {
+        let (_player, havok_body) = setup();
+        world(|state| {
+            state.rigid_bodies[0].active = false;
+            state.rigid_bodies[0].angular_velocity = [2., 3., 10.];
+        });
+        let (physx_body, prop, z, value) = reserve_player_mut(|p| {
+            let member_ref = p
+                .movie
+                .cast_manager
+                .get_cast_mut(1)
+                .create_member_at(2, "field", &mut p.bitmap_manager)
+                .unwrap();
+            let name = Symbol::from_str("box");
+            let mut physics = PhysXPhysicsMember::new();
+            physics.state.bodies.push(PhysXRigidBody {
+                name,
+                angular_velocity: [2., 3., 10.],
+                cached_is_sleeping: true,
+                ..Default::default()
+            });
+            p.movie.cast_manager.find_mut_member_by_ref(&member_ref).unwrap().member_type =
+                CastMemberType::PhysXPhysics(physics);
+            (
+                p.alloc_datum(Datum::PhysXObjectRef(PhysXObjectRef {
+                    cast_lib: 1,
+                    cast_member: 2,
+                    object_type: BuiltInSymbol::RigidBody,
+                    id: 0,
+                    name,
+                })),
+                p.alloc_datum(Datum::Symbol(Symbol::from_str("angularVelocity"))),
+                p.alloc_datum(Datum::Int(3)),
+                p.alloc_datum(Datum::Float(2.)),
+            )
+        });
+        for body in [&havok_body, &physx_body] {
+            player_call_datum_handler(
+                body,
+                BuiltInSymbol::SetProp.into(),
+                &vec![prop.clone(), z.clone(), value.clone()],
+            )
+            .await
+            .unwrap();
+        }
+        world(|state| {
+            let body = &state.rigid_bodies[0];
+            assert_eq!(body.angular_velocity, [2., 3., 2.]);
+            assert!(body.active && body.lingo_disturbed);
+        });
+        reserve_player_ref(|p| {
+            let member = p
+                .movie
+                .cast_manager
+                .find_member_by_ref(&cast_member_ref(1, 2))
+                .unwrap();
+            let CastMemberType::PhysXPhysics(physics) = &member.member_type else {
+                panic!("physics fixture");
+            };
+            let body = &physics.state.bodies[0];
+            assert_eq!(body.angular_velocity, [2., 3., 2.]);
+            assert!(!body.cached_is_sleeping);
+        });
+    });
+}
+
+#[test]
+fn rigid_body_set_prop_preserves_the_standard_setter_and_rejects_bad_indices() {
+    run_test(async {
+        let (_player, body) = setup();
+        let (position, rotation, angle) = reserve_player_mut(|p| {
+            (
+                p.alloc_datum(Datum::Symbol(Symbol::from_str("position"))),
+                p.alloc_datum(Datum::Symbol(Symbol::from_str("rotation"))),
+                p.alloc_datum(Datum::Float(45.)),
+            )
+        });
+        let set_prop = BuiltInSymbol::SetProp.into();
+        assert!(player_call_datum_handler(&body, set_prop, &vec![]).await.is_err());
+        for index in [0, -1, 4, i32::MIN] {
+            let index = reserve_player_mut(|p| p.alloc_datum(Datum::Int(index)));
+            let err = player_call_datum_handler(&body, set_prop, &vec![position.clone(), index, angle.clone()])
+                .await
+                .unwrap_err();
+            assert!(err.message.contains("out of bounds"));
+        }
+        world(|state| {
+            assert_eq!(state.rigid_bodies[0].position, [0., 10., -500.]);
+            assert!(state.rigid_bodies[0].resting_normal.is_some());
+        });
+        player_call_datum_handler(&body, set_prop, &vec![position, vector([1., 2., 3.])])
+            .await
+            .unwrap();
+        let second = reserve_player_mut(|p| p.alloc_datum(Datum::Int(2)));
+        player_call_datum_handler(&body, set_prop, &vec![rotation, second, angle])
+            .await
+            .unwrap();
+        world(|state| {
+            let body = &state.rigid_bodies[0];
+            assert_eq!(body.position, [1., 2., 3.]);
+            assert_eq!(body.rotation_angle, 45.);
+            assert!(body.resting_normal.is_none());
         });
     });
 }
