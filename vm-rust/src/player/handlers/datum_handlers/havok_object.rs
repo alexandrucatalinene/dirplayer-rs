@@ -182,47 +182,6 @@ impl HavokObjectDatumHandlers {
         prop: &str,
         value: Datum,
     ) -> Result<(), ScriptError> {
-        // For rotation, we need to extract list item values via player.get_datum
-        // before borrowing the member mutably.
-        if prop == "rotation" {
-            let (axis, angle) = if let Datum::List(_, items, _) = &value {
-                if items.len() >= 2 {
-                    let axis = match player.get_datum(&items[0]) {
-                        Datum::Vector(v) => *v,
-                        _ => return Err(ScriptError::new("Expected vector for rotation axis".to_string())),
-                    };
-                    let angle = player.get_datum(&items[1]).to_float()?;
-                    (Some(axis), Some(angle))
-                } else {
-                    (None, None)
-                }
-            } else {
-                (None, None)
-            };
-            if let (Some(axis), Some(angle)) = (axis, angle) {
-                let member = player.movie.cast_manager.find_mut_member_by_ref(member_ref)
-                    .ok_or_else(|| ScriptError::new("Havok member not found".to_string()))?;
-                let havok = match &mut member.member_type {
-                    CastMemberType::HavokPhysics(h) => h,
-                    _ => return Err(ScriptError::new("Not a Havok member".to_string())),
-                };
-                {
-                    let rb = havok.state.rigid_bodies.iter_mut()
-                        .find(|r| r.name == rb_name)
-                        .ok_or_else(|| ScriptError::new(format!("Rigid body '{}' not found", rb_name)))?;
-                    rb.rotation_axis = axis;
-                    rb.rotation_angle = angle;
-                    // Update internal quaternion from axis-angle degrees
-                    rb.orientation = crate::player::handlers::datum_handlers::cast_member::havok_physics::quat_from_axis_angle_degrees(axis, angle);
-                    rb.resting_normal = None;
-                    rb.active = true;
-                    rb.sleep_countdown = 0.5;
-                    rb.lingo_disturbed = true;
-                }
-            }
-            return Ok(());
-        }
-
         // Extract rotation data from list BEFORE mutable borrow (to satisfy borrow checker)
         let rotation_data: Option<([f64; 3], f64)> = if prop == "rotation" {
             if let Datum::List(_, items, _) = &value {
