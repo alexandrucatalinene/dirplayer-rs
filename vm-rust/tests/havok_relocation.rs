@@ -342,8 +342,8 @@ fn rigid_body_set_prop_is_case_insensitive_for_handler_and_property() {
             )
         });
         // setProp handler name is case-insensitive; property name is too.
-        let setprop_lower = reserve_player_mut(|p| p.alloc_datum(Datum::Symbol(Symbol::from_str("setprop"))));
-        let err = player_call_datum_handler(&body, setprop_lower.into(), &vec![prop_upper.clone(), index.clone(), value.clone()])
+        let handler = Symbol::from_str("setprop");
+        let err = player_call_datum_handler(&body, handler, &vec![prop_upper.clone(), index.clone(), value.clone()])
             .await
             .unwrap_err();
         assert!(err.message.contains("index must be a number") || err.message.contains("out of bounds") || err.message.contains("Cannot index"), "unexpected error: {}", err.message);
