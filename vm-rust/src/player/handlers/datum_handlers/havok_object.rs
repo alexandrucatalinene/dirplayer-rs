@@ -770,7 +770,6 @@ impl HavokObjectDatumHandlers {
                     return match value {
                         Datum::Vector(arr) => {
                             if offset < 3 {
-                                Ok(player.alloc_datum(Datum::Float(arr[i])))
                                 Ok(player.alloc_datum(Datum::Float(arr[offset])))
                             } else {
                                 Err(ScriptError::new(format!(
