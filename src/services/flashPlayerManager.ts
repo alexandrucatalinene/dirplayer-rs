@@ -30,8 +30,8 @@ interface FlashInstance {
   bridgeId: string | null; // Set when this instance is driven by the main-world bridge
   container: HTMLDivElement;
   canvas: HTMLCanvasElement | null;
-  lastMouseX?: number;
-  lastMouseY?: number;
+  lastPointerPosition?: { canvas: HTMLCanvasElement; width: number; height: number; x: number; y: number };
+  dispatchingPointer?: boolean;
   width: number;   // current render (canvas) width in px; tracked by setFlashSize
   height: number;
   nativeW: number; // SWF native stage size (detail floor for resizes); 0 if unknown
@@ -415,7 +415,6 @@ function dispatchMouseEvent(
   localY: number,
   spriteW?: number,
   spriteH?: number,
-  refreshCursor = false,
 ): boolean {
   const inst = instances.get(instanceKey(spriteNum));
   if (!inst) {
@@ -442,52 +441,63 @@ function dispatchMouseEvent(
     }
   }
 
-  if (refreshCursor && canvasX === inst.lastMouseX && canvasY === inst.lastMouseY) {
-    return false;
+  inst.lastPointerPosition = undefined;
+  if (!inst.bridgeId) {
+    return sendFlashPointer(inst, type, canvasX, canvasY);
   }
+  void bridgeCallMethod(inst.bridgeId, 'dirplayer_dispatchPointer', [type, canvasX, canvasY])
+    .catch(error => console.warn(`[Flash] Pointer dispatch failed for sprite ${spriteNum}:`, error))
+    .finally(() => { inst.lastPointerPosition = undefined; });
+  return true;
+}
 
-  // Cursor reads must refresh the main-world player before sampling its canvas.
-  let handled: boolean;
-  if (inst.bridgeId) {
-    const args = [type, canvasX, canvasY];
-    if (refreshCursor) {
-      const result = bridgeCallMethodSync(inst.bridgeId, 'dirplayer_dispatchPointer', args);
-      if (typeof result !== 'boolean') {
-        return false;
-      }
-      handled = result;
-    } else {
-      void bridgeCallMethod(inst.bridgeId, 'dirplayer_dispatchPointer', args);
-      handled = true;
+function sendFlashPointer(instance: FlashInstance, type: 'down' | 'up' | 'move' | 'refresh', x: number, y: number): boolean {
+  const previousDispatch = instance.dispatchingPointer;
+  instance.dispatchingPointer = true;
+  try {
+    if (type === 'refresh') {
+      const acknowledged = instance.bridgeId
+        ? bridgeCallMethodSync(instance.bridgeId, 'dirplayer_refreshPointer', [x, y])
+        : instance.rufflePlayer?.dirplayer_refreshPointer?.(x, y);
+      return acknowledged === true;
     }
-  } else {
-    const player = inst.rufflePlayer as
-      | { dirplayer_dispatchPointer?: (t: string, x: number, y: number) => boolean }
-      | undefined;
-    if (typeof player?.dirplayer_dispatchPointer !== 'function') {
-      return false;
-    }
-    handled = player.dirplayer_dispatchPointer(type, canvasX, canvasY);
+    return instance.rufflePlayer?.dirplayer_dispatchPointer?.(type, x, y) === true;
+  } catch (error) {
+    console.warn(`[Flash] Pointer dispatch failed for sprite ${instance.spriteNum}:`, error);
+    return false;
+  } finally {
+    instance.dispatchingPointer = previousDispatch;
   }
-  if (type === 'move') {
-    inst.lastMouseX = canvasX;
-    inst.lastMouseY = canvasY;
-  }
-  return handled;
 }
 
 function getFlashCursor(spriteNum: number, x: number, y: number, width: number, height: number): string | null {
-  const canvas = instances.get(instanceKey(spriteNum))?.canvas;
-  if (!canvas) {
+  const key = instanceKey(spriteNum);
+  const instance = instances.get(key);
+  const canvas = instance?.canvas;
+  if (!instance || !canvas?.isConnected || instance.dispatchingPointer || canvas.width <= 0 || canvas.height <= 0
+    || !Number.isFinite(x) || !Number.isFinite(y)
+    || !Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
     return null;
   }
-  try {
-    dispatchMouseEvent(spriteNum, 'move', x, y, width, height, true);
-    return canvas.style.cursor;
-  } catch (e) {
-    console.warn('[Flash] getFlashCursor error:', e);
+
+  const { width: canvasWidth, height: canvasHeight } = canvas;
+  const canvasX = (x / width) * canvasWidth;
+  const canvasY = (y / height) * canvasHeight;
+  let position = instance.lastPointerPosition;
+  if (position?.canvas !== canvas || position.width !== canvasWidth || position.height !== canvasHeight
+    || position.x !== canvasX || position.y !== canvasY) {
+    position = { canvas, width: canvasWidth, height: canvasHeight, x: canvasX, y: canvasY };
+    instance.lastPointerPosition = position;
+    if (!sendFlashPointer(instance, 'refresh', canvasX, canvasY)) {
+      instance.lastPointerPosition = undefined;
+      return null;
+    }
+  }
+  if (instances.get(key) !== instance || instance.canvas !== canvas || !canvas.isConnected
+    || canvas.width !== canvasWidth || canvas.height !== canvasHeight || instance.lastPointerPosition !== position) {
     return null;
   }
+  return canvas.style.cursor;
 }
 
 /**
@@ -1930,7 +1940,7 @@ function hitTest(spriteNum: number, localX: number, localY: number): number {
     }
   }
 
-  inst.lastMouseX = inst.lastMouseY = undefined;
+  inst.lastPointerPosition = undefined;
   // Bridge mode: dirplayer_hitTest lives on the main-world player; call it
   // synchronously (the classification 0–3 must return to Lingo inline).
   if (inst.bridgeId) {

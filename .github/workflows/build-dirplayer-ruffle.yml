@@ -5,6 +5,14 @@ on:
     branches: [main]
     paths:
       - .github/workflows/build-dirplayer-ruffle.yml
+      - scripts/apply-ruffle-patches.sh
+      - scripts/ruffle-pointer-refresh.patch
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/build-dirplayer-ruffle.yml
+      - scripts/apply-ruffle-patches.sh
+      - scripts/ruffle-pointer-refresh.patch
   workflow_dispatch:
     inputs:
       ruffle_ref:
@@ -19,28 +27,37 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   RUFFLE_REPOSITORY: chameleonxxl/ruffle
+  RUFFLE_REF: ${{ inputs.ruffle_ref || 'dirplayer-integration' }}
+  RELEASE_TAG: ${{ inputs.release_tag || 'dirplayer-ruffle-latest' }}
+  ARTIFACT_NAME: dirplayer-ruffle-latest.zip
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    env:
-      RUFFLE_REF: ${{ inputs.ruffle_ref || 'dirplayer-integration' }}
-      RELEASE_TAG: ${{ inputs.release_tag || 'dirplayer-ruffle-latest' }}
-      ARTIFACT_NAME: dirplayer-ruffle-latest.zip
 
     steps:
+      - name: Checkout integration patches
+        uses: actions/checkout@v7.0.1
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+
       - name: Checkout DirPlayer-compatible Ruffle
         uses: actions/checkout@v7.0.1
         with:
           repository: ${{ env.RUFFLE_REPOSITORY }}
           ref: ${{ env.RUFFLE_REF }}
           path: ruffle
+          persist-credentials: false
+
+      - name: Apply integration patches
+        run: sh scripts/apply-ruffle-patches.sh
 
       - name: Set up Node.js
         uses: actions/setup-node@v6.1.0
@@ -96,6 +113,16 @@ jobs:
           path: dirplayer-ruffle-latest.zip
           if-no-files-found: error
 
+  publish:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dirplayer-ruffle
       - name: Publish rolling release asset
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -104,6 +131,7 @@ jobs:
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
             gh release create "$RELEASE_TAG" \
               --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
               --title "DirPlayer Ruffle (rolling)" \
               --notes "Built from ${RUFFLE_REPOSITORY}:${RUFFLE_REF}."
           gh release upload "$RELEASE_TAG" "$ARTIFACT_NAME" \

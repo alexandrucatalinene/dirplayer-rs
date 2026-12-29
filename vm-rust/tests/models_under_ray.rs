@@ -36,6 +36,30 @@ const IDENTITY: [f32; 16] = [
 ];
 
 fn setup(half_width: f32, translation: [f32; 3]) -> (TestPlayer, DatumRef) {
+    setup_in_cast(1, half_width, translation)
+}
+
+fn empty_cast(number: u32) -> CastLib {
+    CastLib {
+        name: String::new(),
+        file_name: String::new(),
+        number,
+        is_external: number > 1,
+        state: CastLibState::Loaded,
+        lctx: None,
+        members: Default::default(),
+        scripts: Default::default(),
+        name_symbols: vec![],
+        preload_mode: 0,
+        capital_x: false,
+        dir_version: 0,
+        palette_id_offset: 0,
+        name_index: Default::default(),
+        font_table: Default::default(),
+    }
+}
+
+fn setup_in_cast(cast_number: u32, half_width: f32, translation: [f32; 3]) -> (TestPlayer, DatumRef) {
     init_symbol_table();
     let player = TestPlayer::new();
     let member = reserve_player_mut(|p| {
@@ -87,26 +111,10 @@ fn setup(half_width: f32, translation: [f32; 3]) -> (TestPlayer, DatumRef) {
             text3d_state: None,
             text3d_source: None,
         };
-        let mut cast = CastLib {
-            name: String::new(),
-            file_name: String::new(),
-            number: 1,
-            is_external: false,
-            state: CastLibState::Loaded,
-            lctx: None,
-            members: Default::default(),
-            scripts: Default::default(),
-            name_symbols: vec![],
-            preload_mode: 0,
-            capital_x: false,
-            dir_version: 0,
-            palette_id_offset: 0,
-            name_index: Default::default(),
-            font_table: Default::default(),
-        };
+        let mut cast = empty_cast(cast_number);
         cast.insert_member(1, CastMember::new(1, CastMemberType::Shockwave3d(world)));
-        p.movie.cast_manager.casts = vec![cast];
-        p.alloc_datum(Datum::CastMember(cast_member_ref(1, 1)))
+        p.movie.cast_manager.casts = (1..cast_number).map(empty_cast).chain([cast]).collect();
+        p.alloc_datum(Datum::CastMember(cast_member_ref(cast_number as i32, 1)))
     });
     (player, member)
 }
@@ -114,13 +122,14 @@ fn setup(half_width: f32, translation: [f32; 3]) -> (TestPlayer, DatumRef) {
 #[test]
 fn collision_callback_passes_the_explicit_target_then_the_collision_details() {
     run_test(async {
-        for (first_param, script_type) in [
-            ("me", ScriptType::Movie),
-            ("me", ScriptType::Parent),
-            ("source", ScriptType::Parent),
+        for (cast_number, first_param, script_type) in [
+            (1, "me", ScriptType::Movie),
+            (1, "me", ScriptType::Parent),
+            (1, "source", ScriptType::Parent),
+            (2, "me", ScriptType::Parent),
         ] {
-            let (_player, _) = setup(1.0, [0.0; 3]);
-            let target = cast_member_ref(1, 2);
+            let (_player, _) = setup_in_cast(cast_number, 1.0, [0.0; 3]);
+            let target = cast_member_ref(cast_number as i32, 2);
             let track = Symbol::from_str("track");
             let obstacle = Symbol::from_str("obstacle");
             let handler = Symbol::from_str("collision");
@@ -129,7 +138,7 @@ fn collision_callback_passes_the_explicit_target_then_the_collision_details() {
             let model_a = Symbol::from_str("modelA");
             let model_b = Symbol::from_str("modelB");
             reserve_player_mut(|p| {
-                let cast = p.movie.cast_manager.get_cast_mut(1);
+                let cast = p.movie.cast_manager.get_cast_mut(cast_number);
                 cast.capital_x = true;
                 cast.name_symbols = vec![
                     handler, Symbol::from_str(first_param), Symbol::from_str("collisionDetails"),
@@ -193,7 +202,8 @@ fn collision_callback_passes_the_explicit_target_then_the_collision_details() {
                 for (key, name) in [(model_a, track), (model_b, obstacle)] {
                     assert!(details.iter().any(|(k, v)| {
                         matches!(p.get_datum(k), Datum::Symbol(s) if *s == key)
-                            && matches!(p.get_datum(v), Datum::Shockwave3dObjectRef(model) if model.name == name)
+                            && matches!(p.get_datum(v), Datum::Shockwave3dObjectRef(model)
+                                if model.name == name && model.cast_lib == cast_number as i32 && model.cast_member == 1)
                     }));
                 }
             });

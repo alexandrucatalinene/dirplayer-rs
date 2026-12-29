@@ -1,0 +1,48 @@
+diff --git a/web/src/lib.rs b/web/src/lib.rs
+--- a/web/src/lib.rs
++++ b/web/src/lib.rs
+@@ -400,6 +400,14 @@ impl RuffleHandle {
+             _ => return false,
+         };
+         self.with_core_mut(|core| core.handle_event(event))
+             .unwrap_or(false)
+     }
++
++    #[wasm_bindgen(js_name = "dirplayerRefreshPointer")]
++    pub fn dirplayer_refresh_pointer(&self, x: f64, y: f64) -> bool {
++        self.with_core_mut(|core| {
++            core.handle_event(PlayerEvent::MouseMove { x, y });
++        })
++        .is_ok()
++    }
+
+diff --git a/web/packages/core/src/internal/player/inner.tsx b/web/packages/core/src/internal/player/inner.tsx
+--- a/web/packages/core/src/internal/player/inner.tsx
++++ b/web/packages/core/src/internal/player/inner.tsx
+@@ -422,5 +422,12 @@ export class InnerPlayer {
+         return (this.instance as unknown as {
+             dirplayerDispatchPointer: (t: string, x: number, y: number) => boolean;
+         }).dirplayerDispatchPointer(type, localX, localY);
+     }
++
++    public dirplayer_refreshPointer(localX: number, localY: number): boolean {
++        const instance = this.instance as unknown as {
++            dirplayerRefreshPointer: (x: number, y: number) => boolean;
++        } | null;
++        return instance?.dirplayerRefreshPointer(localX, localY) ?? false;
++    }
+
+diff --git a/web/packages/core/src/internal/player/ruffle-player-element.tsx b/web/packages/core/src/internal/player/ruffle-player-element.tsx
+--- a/web/packages/core/src/internal/player/ruffle-player-element.tsx
++++ b/web/packages/core/src/internal/player/ruffle-player-element.tsx
+@@ -98,6 +98,10 @@ export class RufflePlayerElement extends HTMLElement {
+         localY: number,
+     ): boolean {
+         return this.#inner.dirplayer_dispatchPointer(type, localX, localY);
+     }
++
++    dirplayer_refreshPointer(localX: number, localY: number): boolean {
++        return this.#inner.dirplayer_refreshPointer(localX, localY);
++    }
+
+     /**

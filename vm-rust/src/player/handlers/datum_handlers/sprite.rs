@@ -145,15 +145,20 @@ fn flash_cursor_code(cursor: &str) -> Option<i32> {
 #[cfg(target_arch = "wasm32")]
 fn get_flash_cursor(sprite_num: i32) -> DatumRef {
     let Some((x, y, width, height)) = reserve_player_ref(|player| {
-        let sprite = player.movie.score.get_sprite(sprite_num as i16)?;
+        let sprite = player.movie.score.get_sprite(i16::try_from(sprite_num).ok()?)?;
         let member = player.movie.cast_manager.find_member_by_ref(sprite.member.as_ref()?)?;
         member.member_type.as_flash()?;
-        let rect = get_sprite_rect_in_context(player, sprite_num as i16);
+        let rect = crate::player::score::get_concrete_sprite_rect(player, sprite);
+        let width = rect.right.checked_sub(rect.left)?;
+        let height = rect.bottom.checked_sub(rect.top)?;
+        if width <= 0 || height <= 0 {
+            return None;
+        }
         Some((
-            player.mouse_loc.0 - rect.0 as i32,
-            player.mouse_loc.1 - rect.1 as i32,
-            rect.2 as i32 - rect.0 as i32,
-            rect.3 as i32 - rect.1 as i32,
+            player.mouse_loc.0.checked_sub(rect.left)?,
+            player.mouse_loc.1.checked_sub(rect.top)?,
+            width,
+            height,
         ))
     }) else {
         return DatumRef::Void;
