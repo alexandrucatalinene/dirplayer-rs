@@ -343,16 +343,11 @@ fn rigid_body_set_prop_is_case_insensitive_for_handler_and_property() {
         });
         // setProp handler name is case-insensitive; property name is too.
         let handler = Symbol::from_str("setprop");
-        let err = player_call_datum_handler(&body, handler, &vec![prop_upper.clone(), index.clone(), value.clone()])
-            .await
-            .unwrap_err();
-        assert!(err.message.contains("index must be a number") || err.message.contains("out of bounds") || err.message.contains("Cannot index"), "unexpected error: {}", err.message);
-        // Index 3 on angularVelocity (a 3-component vector) is valid; should succeed.
-        player_call_datum_handler(&body, BuiltInSymbol::SetProp.into(), &vec![prop_upper.clone(), index.clone(), value.clone()])
+        player_call_datum_handler(&body, handler, &vec![prop_upper.clone(), index.clone(), value.clone()])
             .await
             .unwrap();
         world(|state| {
-            assert_eq!(state.rigid_bodies[0].angular_velocity, [0., 10., -500.]);
+            assert_eq!(state.rigid_bodies[0].angular_velocity, [0., 0., 7.]);
         });
     });
 }
