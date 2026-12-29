@@ -77,11 +77,30 @@ fn set_rigid_body_property(
         }
     };
     let property = player.get_datum(property).string_value()?;
+    // Lingo property names are case-insensitive; normalize so #AngularVelocity
+    // matches the same underlying field as #angularVelocity in both Havok and
+    // PhysX property setters.
+    let property = property.to_lowercase();
     let updated = if let Some(index) = index {
-        let index = player.get_datum(index).int_value()?;
-        let offset = usize::try_from(index).ok().and_then(|i| i.checked_sub(1));
+        // Director lists/vectors are 1-based. Reject non-numeric indices and
+        // out-of-range indices with a Lingo error instead of panicking.
+        let index_num = match player.get_datum(index) {
+            Datum::Int(n) => *n,
+            Datum::Float(n) => *n as i32,
+            other => {
+                return Err(ScriptError::new(format!(
+                    "rigidBody.setProp index must be a number, got {}",
+                    other.type_str()
+                )))
+            }
+        };
+        let offset = index_num
+            .checked_sub(1)
+            .and_then(|i| usize::try_from(i).ok());
         let out_of_bounds = || {
-            ScriptError::new(format!("Index {index} out of bounds for rigidBody.{property}"))
+            ScriptError::new(format!(
+                "Index {index_num} out of bounds for rigidBody.{property}"
+            ))
         };
         let offset = offset.ok_or_else(&out_of_bounds)?;
         let current = get(player, &property)?;

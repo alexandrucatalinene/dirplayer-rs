@@ -328,3 +328,89 @@ fn rigid_body_set_prop_preserves_the_standard_setter_and_rejects_bad_indices() {
         });
     });
 }
+
+
+#[test]
+fn rigid_body_set_prop_is_case_insensitive_for_handler_and_property() {
+    run_test(async {
+        let (_player, body) = setup();
+        let (prop_upper, index, value) = reserve_player_mut(|p| {
+            (
+                p.alloc_datum(Datum::Symbol(Symbol::from_str("AngularVelocity"))),
+                p.alloc_datum(Datum::Int(3)),
+                p.alloc_datum(Datum::Float(7.)),
+            )
+        });
+        // setProp handler name is case-insensitive; property name is too.
+        let setprop_lower = reserve_player_mut(|p| p.alloc_datum(Datum::Symbol(Symbol::from_str("setprop"))));
+        let err = player_call_datum_handler(&body, setprop_lower.into(), &vec![prop_upper.clone(), index.clone(), value.clone()])
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("index must be a number") || err.message.contains("out of bounds") || err.message.contains("Cannot index"), "unexpected error: {}", err.message);
+        // Index 3 on angularVelocity (a 3-component vector) is valid; should succeed.
+        player_call_datum_handler(&body, BuiltInSymbol::SetProp.into(), &vec![prop_upper.clone(), index.clone(), value.clone()])
+            .await
+            .unwrap();
+        world(|state| {
+            assert_eq!(state.rigid_bodies[0].angular_velocity, [0., 10., -500.]);
+        });
+    });
+}
+
+#[test]
+fn rigid_body_set_prop_rejects_non_numeric_index() {
+    run_test(async {
+        let (_player, body) = setup();
+        let (position, bad_index, value) = reserve_player_mut(|p| {
+            (
+                p.alloc_datum(Datum::Symbol(Symbol::from_str("position"))),
+                p.alloc_datum(Datum::Symbol(Symbol::from_str("notanumber"))),
+                p.alloc_datum(Datum::Float(1.)),
+            )
+        });
+        let set_prop = BuiltInSymbol::SetProp.into();
+        let err = player_call_datum_handler(&body, set_prop, &vec![position.clone(), bad_index, value.clone()])
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("must be a number"), "unexpected error: {}", err.message);
+    });
+}
+
+#[test]
+fn rigid_body_set_prop_rejects_zero_and_negative_indices() {
+    run_test(async {
+        let (_player, body) = setup();
+        let (position, value) = reserve_player_mut(|p| {
+            (
+                p.alloc_datum(Datum::Symbol(Symbol::from_str("position"))),
+                p.alloc_datum(Datum::Float(1.)),
+            )
+        });
+        let set_prop = BuiltInSymbol::SetProp.into();
+        for index_val in [0, -1, i32::MIN] {
+            let index = reserve_player_mut(|p| p.alloc_datum(Datum::Int(index_val)));
+            let err = player_call_datum_handler(&body, set_prop, &vec![position.clone(), index, value.clone()])
+                .await
+                .unwrap_err();
+            assert!(err.message.contains("out of bounds"), "index {index_val}: unexpected error: {}", err.message);
+        }
+    });
+}
+
+#[test]
+fn rigid_body_get_prop_indexed_read_is_safe_for_bad_indices() {
+    run_test(async {
+        let (_player, body) = setup();
+        let (position, bad_index) = reserve_player_mut(|p| {
+            (
+                p.alloc_datum(Datum::Symbol(Symbol::from_str("position"))),
+                p.alloc_datum(Datum::Int(0)),
+            )
+        });
+        let get_prop = BuiltInSymbol::GetProp.into();
+        let err = player_call_datum_handler(&body, get_prop, &vec![position.clone(), bad_index])
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("out of bounds"), "unexpected error: {}", err.message);
+    });
+}

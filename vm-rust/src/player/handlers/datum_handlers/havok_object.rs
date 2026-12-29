@@ -747,23 +747,40 @@ impl HavokObjectDatumHandlers {
                 // If a numeric index follows the prop name, return the Nth
                 // component of the prop's value (vector or list).
                 if args.len() >= 2 {
-                    let index = player.get_datum(&args[1]).int_value()?;
+                    let index_num = match player.get_datum(&args[1]) {
+                        Datum::Int(n) => *n,
+                        Datum::Float(n) => *n as i32,
+                        other => {
+                            return Err(ScriptError::new(format!(
+                                "rigidBody.getProp index must be a number, got {}",
+                                other.type_str()
+                            )))
+                        }
+                    };
+                    let offset = index_num
+                        .checked_sub(1)
+                        .and_then(|i| usize::try_from(i).ok());
+                    let out_of_bounds = || {
+                        ScriptError::new(format!(
+                            "Index {index_num} out of bounds for rigidBody.{prop}"
+                        ))
+                    };
+                    let offset = offset.ok_or_else(&out_of_bounds)?;
                     let value = player.get_datum(&result).clone();
                     return match value {
                         Datum::Vector(arr) => {
-                            let i = (index - 1) as usize;
-                            if i < 3 {
+                            if offset < 3 {
                                 Ok(player.alloc_datum(Datum::Float(arr[i])))
+                                Ok(player.alloc_datum(Datum::Float(arr[offset])))
                             } else {
                                 Err(ScriptError::new(format!(
-                                    "Vector index {} out of range (1..3) for rigidBody.{}", index, prop
+                                    "Vector index {index_num} out of range (1..3) for rigidBody.{prop}"
                                 )))
                             }
                         }
                         Datum::List(_, items, _) => {
-                            let i = (index - 1) as usize;
-                            items.get(i).cloned().ok_or_else(|| ScriptError::new(format!(
-                                "List index {} out of range for rigidBody.{}", index, prop
+                            items.get(offset).cloned().ok_or_else(|| ScriptError::new(format!(
+                                "List index {index_num} out of range for rigidBody.{prop}"
                             )))
                         }
                         _ => Ok(result),
