@@ -280,20 +280,11 @@ impl PhysXObjectDatumHandlers {
         prop: &str,
         value: Datum,
     ) -> Result<(), ScriptError> {
-        // `orientation` setter takes [vector(axis), angleDeg] — extract from
-        // the Lingo list before the mutable borrow.
-        let orient_data: Option<[f64; 4]> = if prop.eq_ignore_ascii_case("orientation") {
-            if let Datum::List(_, items, _) = &value {
-                if items.len() >= 2 {
-                    let axis = match player.get_datum(&items[0]) {
-                        Datum::Vector(v) => *v,
-                        _ => return Err(ScriptError::new("orientation expects [vector, angle]".to_string())),
-                    };
-                    let angle = player.get_datum(&items[1]).to_float()?;
-                    Some([axis[0], axis[1], axis[2], angle])
-                } else { None }
-            } else { None }
-        } else { None };
+        let orient_data = if prop.eq_ignore_ascii_case("orientation") {
+            super::rigid_body_axis_angle(player, &value)?
+        } else {
+            None
+        };
 
         let member = player.movie.cast_manager.find_mut_member_by_ref(member_ref)
             .ok_or_else(|| ScriptError::new("PhysX member not found".to_string()))?;
@@ -311,11 +302,11 @@ impl PhysXObjectDatumHandlers {
                 else { return Err(ScriptError::new("Expected vector".to_string())); }
             },
             "orientation" => {
-                if let Some(o) = orient_data {
-                    if o[0] == 0.0 && o[1] == 0.0 && o[2] == 0.0 {
+                if let Some(([x, y, z], angle)) = orient_data {
+                    if x == 0.0 && y == 0.0 && z == 0.0 {
                         return Err(ScriptError::new("orientation axis cannot be zero".to_string()));
                     }
-                    rb.orientation = o;
+                    rb.orientation = [x, y, z, angle];
                     rb.cached_is_sleeping = false;
                 }
             },
@@ -604,36 +595,17 @@ impl PhysXObjectDatumHandlers {
                 }
                 Ok(player.alloc_datum(Datum::Int(0)))
             },
-            "getProp" => {
-                let prop = player.get_datum(&args[0]).string_value()?;
-                let result = Self::get_rigid_body_prop(player, member_ref, rb_name, &prop)?;
-                // `obj.prop[N]` bytecode form: getProp(#prop, N) returns the
-                // Nth component when the prop value is a vector or list.
-                if args.len() >= 2 {
-                    let index = player.get_datum(&args[1]).int_value()?;
-                    let value = player.get_datum(&result).clone();
-                    return match value {
-                        Datum::Vector(arr) => {
-                            let i = (index - 1) as usize;
-                            if i < 3 {
-                                Ok(player.alloc_datum(Datum::Float(arr[i])))
-                            } else {
-                                Err(ScriptError::new(format!(
-                                    "Vector index {} out of range (1..3) for rigidBody.{}", index, prop
-                                )))
-                            }
-                        }
-                        Datum::List(_, items, _) => {
-                            let i = (index - 1) as usize;
-                            items.get(i).cloned().ok_or_else(|| ScriptError::new(format!(
-                                "List index {} out of range for rigidBody.{}", index, prop
-                            )))
-                        }
-                        _ => Ok(result),
-                    };
-                }
-                Ok(result)
-            },
+            "getProp" => super::get_rigid_body_property(player, args, |player, prop| {
+                Self::get_rigid_body_prop(player, member_ref, rb_name, prop)
+            }),
+            "setProp" => super::set_rigid_body_property(
+                player,
+                args,
+                |player, prop| Self::get_rigid_body_prop(player, member_ref, rb_name, prop),
+                |player, prop, value| {
+                    Self::set_rigid_body_prop(player, member_ref, rb_name, prop, value)
+                },
+            ),
             "setConvexHull" => {
                 // setConvexHull(vertList, faceList)
                 //   vertList = list of vector(x,y,z)

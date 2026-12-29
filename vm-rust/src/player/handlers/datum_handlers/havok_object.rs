@@ -182,66 +182,10 @@ impl HavokObjectDatumHandlers {
         prop: &str,
         value: Datum,
     ) -> Result<(), ScriptError> {
-        // For rotation, we need to extract list item values via player.get_datum
-        // before borrowing the member mutably.
-        if prop == "rotation" {
-            let (axis, angle) = if let Datum::List(_, items, _) = &value {
-                if items.len() >= 2 {
-                    let axis = match player.get_datum(&items[0]) {
-                        Datum::Vector(v) => *v,
-                        _ => return Err(ScriptError::new("Expected vector for rotation axis".to_string())),
-                    };
-                    let angle = player.get_datum(&items[1]).to_float()?;
-                    (Some(axis), Some(angle))
-                } else {
-                    (None, None)
-                }
-            } else {
-                (None, None)
-            };
-            if let (Some(axis), Some(angle)) = (axis, angle) {
-                let member = player.movie.cast_manager.find_mut_member_by_ref(member_ref)
-                    .ok_or_else(|| ScriptError::new("Havok member not found".to_string()))?;
-                let havok = match &mut member.member_type {
-                    CastMemberType::HavokPhysics(h) => h,
-                    _ => return Err(ScriptError::new("Not a Havok member".to_string())),
-                };
-                {
-                    let rb = havok.state.rigid_bodies.iter_mut()
-                        .find(|r| r.name == rb_name)
-                        .ok_or_else(|| ScriptError::new(format!("Rigid body '{}' not found", rb_name)))?;
-                    rb.rotation_axis = axis;
-                    rb.rotation_angle = angle;
-                    // Update internal quaternion from axis-angle degrees
-                    rb.orientation = crate::player::handlers::datum_handlers::cast_member::havok_physics::quat_from_axis_angle_degrees(axis, angle);
-                    rb.resting_normal = None;
-                    rb.active = true;
-                    rb.sleep_countdown = 0.5;
-                    rb.lingo_disturbed = true;
-                }
-            }
-            return Ok(());
-        }
-
-        // Extract rotation data from list BEFORE mutable borrow (to satisfy borrow checker)
-        let rotation_data: Option<([f64; 3], f64)> = if prop == "rotation" {
-            if let Datum::List(_, items, _) = &value {
-                if items.len() >= 2 {
-                    let axis = if let Datum::Vector(v) = player.get_datum(&items[0]) { Some(*v) } else { None };
-                    let angle = player.get_datum(&items[1]).to_float().unwrap_or(0.0);
-                    axis.map(|a| (a, angle))
-                } else { None }
-            } else { None }
-        } else { None };
-
-        // Read W3D refs BEFORE mutably borrowing havok (for position sync)
-        let (w3d_cast_lib, w3d_cast_member) = {
-            let member = player.movie.cast_manager.find_member_by_ref(member_ref)
-                .ok_or_else(|| ScriptError::new("Havok member not found".to_string()))?;
-            match &member.member_type {
-                CastMemberType::HavokPhysics(h) => (h.state.w3d_cast_lib, h.state.w3d_cast_member),
-                _ => return Err(ScriptError::new("Not a Havok member".to_string())),
-            }
+        let rotation_data = if prop == "rotation" {
+            super::rigid_body_axis_angle(player, &value)?
+        } else {
+            None
         };
 
         let member = player.movie.cast_manager.find_mut_member_by_ref(member_ref)
@@ -251,11 +195,12 @@ impl HavokObjectDatumHandlers {
             _ => return Err(ScriptError::new("Not a Havok member".to_string())),
         };
 
-        // Track whether W3D sync is needed
-        let mut needs_w3d_sync = false;
-
-        // Update the HavokRigidBody fields
-        {
+        let w3d_ref = CastMemberRef {
+            cast_lib: havok.state.w3d_cast_lib,
+            cast_member: havok.state.w3d_cast_member,
+        };
+        let transform = {
+            let mut needs_w3d_sync = false;
             // Captured before the &mut borrow below so the angularMomentum setter can convert
             // the meter-scale L back to display-unit angular velocity (÷ worldScale²).
             let world_scale = havok.state.scale;
@@ -264,12 +209,21 @@ impl HavokObjectDatumHandlers {
                 .ok_or_else(|| ScriptError::new(format!("Rigid body '{}' not found", rb_name)))?;
 
             match prop {
-                "position" => { if let Datum::Vector(v) = &value { relocate(rb, *v); needs_w3d_sync = true; } else { return Err(ScriptError::new("Expected vector".to_string())); } }
+                "position" => {
+                    let Datum::Vector(v) = &value else {
+                        return Err(ScriptError::new("Expected vector".into()));
+                    };
+                    relocate(rb, *v);
+                    needs_w3d_sync = true;
+                }
                 "rotation" => {
                     if let Some((axis, angle)) = rotation_data {
                         rb.rotation_axis = axis;
                         rb.rotation_angle = angle;
-                        rb.orientation = crate::player::handlers::datum_handlers::cast_member::havok_physics::quat_from_axis_angle_degrees(axis, angle);
+                        rb.orientation =
+                            super::cast_member::havok_physics::quat_from_axis_angle_degrees(
+                                axis, angle,
+                            );
                         rb.resting_normal = None;
                         rb.active = true;
                         rb.sleep_countdown = 0.5;
@@ -326,26 +280,18 @@ impl HavokObjectDatumHandlers {
                 } else { return Err(ScriptError::new("Expected vector".to_string())); } }
                 _ => return Err(ScriptError::new(format!("Cannot set rigidBody property: {}", prop))),
             }
-        }
+            needs_w3d_sync.then(|| {
+                super::cast_member::havok_physics::build_sync_transform(
+                    rb.position,
+                    rb.orientation,
+                    rb.center_of_mass,
+                    rb.sync_scale,
+                )
+            })
+        };
 
-        // Collect sync data after property update
-        let sync_data = if needs_w3d_sync {
-            havok.state.rigid_bodies.iter()
-                .find(|r| r.name.as_str().eq_ignore_ascii_case(rb_name.as_str()))
-                .map(|rb| (rb.position, rb.orientation, rb.center_of_mass, rb.sync_scale))
-        } else { None };
-
-        // Sync rigid body position+rotation to W3D model transform (quaternion-based).
-        // Goes through set_node_transform so the Lingo-visible persistent datum
-        // is also updated, not just node_transforms.
-        if let Some((pos, orientation, com, sscale)) = sync_data {
-            let t = crate::player::handlers::datum_handlers::cast_member::havok_physics::build_sync_transform(
-                pos, orientation, com, sscale,
-            );
-            let w3d_ref = CastMemberRef { cast_lib: w3d_cast_lib, cast_member: w3d_cast_member };
-            crate::player::handlers::datum_handlers::shockwave3d_object::set_node_transform(
-                player, &w3d_ref, rb_name, t,
-            );
+        if let Some(transform) = transform {
+            super::shockwave3d_object::set_node_transform(player, &w3d_ref, rb_name, transform);
         }
 
         Ok(())
@@ -734,37 +680,19 @@ impl HavokObjectDatumHandlers {
                 // Do NOT shift rb.position — that would break Lingo readback.
                 Ok(DatumRef::Void)
             }
-            "getProp" => {
-                let prop = player.get_datum(&args[0]).string_value()?;
-                let result = Self::get_rigid_body_prop(player, member_ref, rb_name, &prop)?;
-                // Bytecode form `obj.prop[N]` compiles to obj.getProp(#prop, N).
-                // If a numeric index follows the prop name, return the Nth
-                // component of the prop's value (vector or list).
-                if args.len() >= 2 {
-                    let index = player.get_datum(&args[1]).int_value()?;
-                    let value = player.get_datum(&result).clone();
-                    return match value {
-                        Datum::Vector(arr) => {
-                            let i = (index - 1) as usize;
-                            if i < 3 {
-                                Ok(player.alloc_datum(Datum::Float(arr[i])))
-                            } else {
-                                Err(ScriptError::new(format!(
-                                    "Vector index {} out of range (1..3) for rigidBody.{}", index, prop
-                                )))
-                            }
-                        }
-                        Datum::List(_, items, _) => {
-                            let i = (index - 1) as usize;
-                            items.get(i).cloned().ok_or_else(|| ScriptError::new(format!(
-                                "List index {} out of range for rigidBody.{}", index, prop
-                            )))
-                        }
-                        _ => Ok(result),
-                    };
-                }
-                Ok(result)
+            name if name.eq_ignore_ascii_case("getProp") => {
+                super::get_rigid_body_property(player, args, |player, prop| {
+                    Self::get_rigid_body_prop(player, member_ref, rb_name, prop)
+                })
             }
+            name if name.eq_ignore_ascii_case("setProp") => super::set_rigid_body_property(
+                player,
+                args,
+                |player, prop| Self::get_rigid_body_prop(player, member_ref, rb_name, prop),
+                |player, prop, value| {
+                    Self::set_rigid_body_prop(player, member_ref, rb_name, prop, value)
+                },
+            ),
             _ => Err(ScriptError::new(format!("No handler {} for rigidBody", handler_name))),
         }
     }

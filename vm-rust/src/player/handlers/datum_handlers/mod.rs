@@ -45,21 +45,158 @@ use self::{
     sound_channel::SoundChannelDatumHandlers, sprite::SpriteDatumHandlers,
     string::StringDatumHandlers, string_chunk::StringChunkHandlers, timeout::TimeoutDatumHandlers,
 };
-use std::collections::VecDeque;
+use std::{borrow::Cow, collections::VecDeque};
 
 use crate::player::symbols::builtin::BuiltInSymbol;
 use crate::player::symbols::symbol::Symbol;
 use crate::{
-    director::lingo::datum::DatumType,
+    director::lingo::datum::{Datum, DatumType},
     player::{
-        format_datum, reserve_player_mut, reserve_player_ref,
+        DatumRef, DirPlayer, ScriptError, ScriptErrorCode, format_datum, reserve_player_mut,
+        reserve_player_ref,
         xtra::manager::{
             call_xtra_instance_async_handler, call_xtra_instance_handler,
             has_xtra_instance_async_handler,
         },
-        DatumRef, ScriptError, ScriptErrorCode,
     },
 };
+
+fn rigid_body_component(value: &Datum) -> Result<f64, ScriptError> {
+    let number = match value {
+        Datum::String(s) => super::types::TypeHandlers::float_impl(s),
+        _ => Some(value.to_float()?),
+    };
+    number
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| ScriptError::new("Expected a finite rigidBody component".into()))
+}
+
+fn rigid_body_axis_angle(
+    player: &DirPlayer,
+    value: &Datum,
+) -> Result<Option<([f64; 3], f64)>, ScriptError> {
+    let Datum::List(_, items, _) = value else {
+        return Ok(None);
+    };
+    if items.len() < 2 {
+        return Ok(None);
+    }
+    let Datum::Vector(axis) = player.get_datum(&items[0]) else {
+        return Err(ScriptError::new("Expected vector for rotation axis".into()));
+    };
+    if !axis.iter().all(|v| v.is_finite()) {
+        return Err(ScriptError::new("Expected a finite rotation axis".into()));
+    }
+    let angle = rigid_body_component(player.get_datum(&items[1]))?;
+    Ok(Some((*axis, angle)))
+}
+
+fn rigid_body_property_name(value: &Datum) -> Result<Cow<'static, str>, ScriptError> {
+    if let Datum::Symbol(symbol) = value {
+        return Ok(Cow::Borrowed(symbol.as_lower_str()));
+    }
+    let mut name = value.string_value()?;
+    name.make_ascii_lowercase();
+    Ok(Cow::Owned(name))
+}
+
+fn rigid_body_index(index: &Datum, property: &str, len: usize) -> Result<usize, ScriptError> {
+    let n = match index {
+        Datum::Int(_) | Datum::Float(_) | Datum::String(_) | Datum::StringChunk(..) => {
+            index.int_value()?
+        }
+        _ => {
+            return Err(ScriptError::new(format!(
+                "rigidBody index must be a number, got {}",
+                index.type_str()
+            )));
+        }
+    };
+    usize::try_from(n)
+        .ok()
+        .and_then(|i| i.checked_sub(1))
+        .filter(|&i| i < len)
+        .ok_or_else(|| {
+            ScriptError::new(format!("Index {n} out of bounds for rigidBody.{property}"))
+        })
+}
+
+fn get_rigid_body_property(
+    player: &mut DirPlayer,
+    args: &[DatumRef],
+    get: impl FnOnce(&mut DirPlayer, &str) -> Result<DatumRef, ScriptError>,
+) -> Result<DatumRef, ScriptError> {
+    let (property, index) = match args {
+        [property] => (property, None),
+        [property, index] => (property, Some(index)),
+        _ => {
+            return Err(ScriptError::new(
+                "rigidBody.getProp expects a property and optional index".into(),
+            ));
+        }
+    };
+    let property = rigid_body_property_name(player.get_datum(property))?;
+    let result = get(player, &property)?;
+    let Some(index) = index else {
+        return Ok(result);
+    };
+    let index = player.get_datum(index);
+    match player.get_datum(&result) {
+        Datum::Vector(v) => {
+            let component = v[rigid_body_index(index, &property, v.len())?];
+            Ok(player.alloc_datum(Datum::Float(component)))
+        }
+        Datum::List(_, items, _) => {
+            Ok(items[rigid_body_index(index, &property, items.len())?].clone())
+        }
+        _ => Ok(result),
+    }
+}
+
+fn set_rigid_body_property(
+    player: &mut DirPlayer,
+    args: &[DatumRef],
+    get: impl FnOnce(&mut DirPlayer, &str) -> Result<DatumRef, ScriptError>,
+    set: impl FnOnce(&mut DirPlayer, &str, Datum) -> Result<(), ScriptError>,
+) -> Result<DatumRef, ScriptError> {
+    let (property, index, value) = match args {
+        [property, value] => (property, None, value),
+        [property, index, value] => (property, Some(index), value),
+        _ => {
+            return Err(ScriptError::new(
+                "rigidBody.setProp expects a property, optional index and value".into(),
+            ));
+        }
+    };
+    let property = rigid_body_property_name(player.get_datum(property))?;
+    let updated = if let Some(index) = index {
+        let current = get(player, &property)?;
+        let index = player.get_datum(index);
+        match player.get_datum(&current) {
+            Datum::Vector(v) => {
+                let offset = rigid_body_index(index, &property, v.len())?;
+                let mut v = *v;
+                v[offset] = rigid_body_component(player.get_datum(value))?;
+                Datum::Vector(v)
+            }
+            Datum::List(kind, items, sorted) => {
+                let offset = rigid_body_index(index, &property, items.len())?;
+                let mut items = items.clone();
+                items[offset] = value.clone();
+                Datum::List(kind.clone(), items, *sorted)
+            }
+            _ => {
+                return Err(ScriptError::new(format!(
+                    "Cannot index rigidBody.{property}"
+                )));
+            }
+        }
+    } else {
+        player.get_datum(value).clone()
+    };
+    set(player, &property, updated)?;
+    Ok(DatumRef::Void)
+}
 
 pub async fn player_call_datum_handler(
     obj_ref: &DatumRef,
