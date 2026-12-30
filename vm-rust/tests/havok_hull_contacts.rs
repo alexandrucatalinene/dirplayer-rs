@@ -265,6 +265,63 @@ fn a_sweep_misses_empty_space_and_hits_the_nearest_face_first() {
 }
 
 #[test]
+fn frictionless_spheres_do_not_gain_rotation_from_a_cached_plane() {
+    let mut s = sphere_on_track(0.75);
+    s.rigid_bodies[1].linear_velocity[0] = 3.0;
+    for _ in 0..5 { step_native(&mut s, 0.01, 1); }
+    let b = &s.rigid_bodies[1];
+    assert!((b.linear_velocity[0] - 3.0).abs() < 1e-8);
+    assert!(b.angular_velocity[1].abs() < 1e-8);
+}
+
+#[test]
+fn a_disabled_floor_releases_cached_support_and_does_not_catch_a_sweep() {
+    let mut s = sphere_on_track(0.75);
+    step_native(&mut s, 0.01, 1);
+    s.disabled_collision_pairs.push((s.rigid_bodies[1].name, s.rigid_bodies[0].name));
+    s.rigid_bodies[1].linear_velocity[2] = -1.0;
+    step_native(&mut s, 0.01, 1);
+    assert!(s.rigid_bodies[1].position[2] < 0.8);
+    s.rigid_bodies[1].linear_velocity[2] = -1000.0;
+    step_native(&mut s, 0.01, 1);
+    assert!(s.rigid_bodies[1].position[2] < -5.0);
+    assert!(s.collision_list_cache.is_empty());
+}
+
+#[test]
+fn a_sphere_keeps_support_while_rolling_down_a_slope() {
+    let mut s = sphere_on_track(0.75);
+    s.gravity[2] = -10.0;
+    for v in &mut s.collision_meshes[0].vertices { v[2] = 0.2 * v[0]; }
+    s.collision_meshes[0].compute_aabb();
+    s.rigid_bodies[0].friction = 1.0;
+    let b = &mut s.rigid_bodies[1];
+    b.friction = 0.5;
+    b.inverse_inertia_tensor = [0.002,0.,0., 0.,0.002,0., 0.,0.,0.002];
+    for _ in 0..100 { step_native(&mut s, 0.01, 1); }
+    let b = &s.rigid_bodies[1];
+    assert!(b.position[0] < -0.1 && b.angular_velocity[1] < 0.0);
+    assert!(((b.position[2] - 0.2 * b.position[0]) / 1.04_f64.sqrt() - 0.8).abs() < 1e-5);
+}
+
+#[test]
+fn a_meshless_box_stack_settles_without_gaining_height() {
+    let mut s = HavokPhysicsState { gravity: [0.,0.,-10.], ground_z: 0.0, scale: 1.0, ..Default::default() };
+    for (i, name) in [BuiltInSymbol::Ground, BuiltInSymbol::Model, BuiltInSymbol::RigidBody].into_iter().enumerate() {
+        let mut b = HavokRigidBody::new_movable(name.into(), 1.0, true);
+        b.position[2] = 0.5 + i as f64;
+        b.is_box = true;
+        b.inertia_half_extents = [0.5; 3];
+        s.rigid_bodies.push(b);
+    }
+    for _ in 0..240 { step_native(&mut s, 0.01, 2); }
+    for (i, b) in s.rigid_bodies.iter().enumerate() {
+        assert!((b.position[2] - 0.5 - i as f64).abs() < 0.03);
+        assert!(b.linear_velocity[2].abs() < 0.1);
+    }
+}
+
+#[test]
 fn upward_velocity_releases_a_cached_floor() {
     let mut state = sphere_on_track(0.75);
     step_native(&mut state, 0.01, 1);
