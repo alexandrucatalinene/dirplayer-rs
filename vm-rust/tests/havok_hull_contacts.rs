@@ -323,6 +323,31 @@ fn a_meshless_box_stack_settles_without_gaining_height() {
 }
 
 #[test]
+fn relocation_of_a_sleeping_body_checks_terrain_without_waking_it() {
+    use vm_rust::player::handlers::datum_handlers::cast_member::havok_physics::body_blocked_at;
+    let mut s = sphere_on_track(10.0);
+    s.rigid_bodies[1].active = false;
+    let q = s.rigid_bodies[1].orientation;
+    assert!(body_blocked_at(&mut s, 1, [0., 0., 0.2], q));
+    assert!(!s.rigid_bodies[1].active);
+    assert_eq!(s.rigid_bodies[1].position[2], 10.0);
+}
+
+#[test]
+fn a_translated_hull_crosses_terrain_even_if_its_model_origin_does_not() {
+    let mut s = chassis_on_track(true, 15.0);
+    s.gravity = [0.; 3];
+    let b = &mut s.rigid_bodies[1];
+    for v in &mut b.collision_hull_local { v[2] -= 10.0; }
+    b.center_of_mass[2] = -10.0;
+    b.linear_velocity[2] = -1000.0;
+    step_native(&mut s, 0.01, 1);
+    assert!(s.rigid_bodies[1].position[2] > 10.0);
+    assert_eq!(s.collision_list_cache.len(), 1);
+    assert!(s.collision_list_cache[0].normal[2] > 0.99);
+}
+
+#[test]
 fn upward_velocity_releases_a_cached_floor() {
     let mut state = sphere_on_track(0.75);
     step_native(&mut state, 0.01, 1);
