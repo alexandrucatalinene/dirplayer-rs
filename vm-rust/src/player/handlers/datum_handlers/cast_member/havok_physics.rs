@@ -1075,33 +1075,27 @@ fn resolve_single_contact(state: &mut HavokPhysicsState, contact: &CollisionCont
     }
 }
 
+const SLEEP_DELAY: f64 = 0.5;
+
+fn apply_contact_impulse(rb: &mut HavokRigidBody, point: V3, impulse: V3) {
+    if rb.pinned || rb.inverse_mass <= 0.0 { return; }
+    if !rb.active {
+        rb.active = true;
+        rb.sleep_countdown = SLEEP_DELAY;
+    }
+    rb.linear_velocity = v3_add(rb.linear_velocity, v3_scale(impulse, rb.inverse_mass));
+    let torque = v3_cross(contact_arm(rb, point), impulse);
+    rb.angular_velocity = v3_add(rb.angular_velocity, mat3_transform(world_inv_inertia(rb), torque));
+}
+
 /// Apply impulse to both bodies. Body A gets +impulse, Body B gets -impulse.
 /// From PPC: applyImpulsePair (0x5B540)
 fn apply_impulse_pair(state: &mut HavokPhysicsState, impulse: V3, contact: &CollisionContact) {
     if v3_len_sq(impulse) < 1e-20 { return; }
 
-    // Body A
-    {
-        let rb = &mut state.rigid_bodies[contact.body_a];
-        if !rb.pinned && rb.inverse_mass > 0.0 {
-            rb.linear_velocity = v3_add(rb.linear_velocity, v3_scale(impulse, rb.inverse_mass));
-            let r = contact_arm(rb, contact.point);
-            let t = v3_cross(r, impulse);
-            let ang_impulse = mat3_transform(world_inv_inertia(rb), t);
-            rb.angular_velocity = v3_add(rb.angular_velocity, ang_impulse);
-        }
-    }
-    // Body B (if dynamic)
-    if let Some(b_idx) = contact.body_b {
-        let rb = &mut state.rigid_bodies[b_idx];
-        if !rb.pinned && rb.inverse_mass > 0.0 {
-            let neg = v3_neg(impulse);
-            rb.linear_velocity = v3_add(rb.linear_velocity, v3_scale(neg, rb.inverse_mass));
-            let r = contact_arm(rb, contact.point);
-            let t = v3_cross(r, neg);
-            let ang_impulse = mat3_transform(world_inv_inertia(rb), t);
-            rb.angular_velocity = v3_add(rb.angular_velocity, ang_impulse);
-        }
+    apply_contact_impulse(&mut state.rigid_bodies[contact.body_a], contact.point, impulse);
+    if let Some(i) = contact.body_b {
+        apply_contact_impulse(&mut state.rigid_bodies[i], contact.point, v3_neg(impulse));
     }
 }
 
@@ -1537,46 +1531,25 @@ pub fn step_native(state: &mut HavokPhysicsState, time_increment: f64, num_sub_s
     // the linear response (angV stayed 0), so there is no measurement of
     // Director's torque law to justify moving it. These keep their previous
     // absolute values (434 / 158.76 at N=7) so this change isolates linear force.
-    let n_sq = (n_subs * n_subs) as f64;                // 49 at N=7
+    let n_sq = (n_subs as f64).powi(2);
     let torque_scale_pitch_roll: f64 = n_sq * (62.0 / 7.0);  // 434
     let torque_scale_yaw: f64 = n_sq * 3.24;                  // 158.76
-    let saved_forces: Vec<([f64;3],[f64;3])> = state.rigid_bodies.iter()
-        .map(|rb| (rb.force, rb.torque)).collect();
-    // Step-callback forces (registerStepCallback, e.g. age-of-speed gravity) are
-    // per-sub-step and applied at FULL strength — no force_scale — because the
-    // callback in real Havok fires once per sub-step. dirplayer fires it once but
-    // re-applies here every sub-step, which is equivalent for a constant force.
-    let saved_step: Vec<([f64;3],[f64;3])> = state.rigid_bodies.iter()
-        .map(|rb| (rb.step_force, rb.step_torque)).collect();
+    for rb in &mut state.rigid_bodies {
+        let scales = if rb.driven {
+            [torque_scale_pitch_roll, torque_scale_pitch_roll, torque_scale_yaw]
+        } else {
+            [force_scale; 3]
+        };
+        for k in 0..3 {
+            rb.step_force[k] += rb.force[k] / force_scale;
+            rb.step_torque[k] += rb.torque[k] / scales[k];
+        }
+    }
 
-    for _sub in 0..n_subs {
-        // Reset forces to game values each substep (gravity/drag added in
-        // step_single). The per-axis force/torque dividers are a SuperSonic-
-        // specific calibration; applying them to OTHER hover cars crushes their
-        // suspension's levelling torque (~0.2%) and tips them over on tilted
-        // roads. Only driven (makeMovableRigidBody) bodies use the calibration;
-        // every other body gets its applied force/torque verbatim.
-        for (i, rb) in state.rigid_bodies.iter_mut().enumerate() {
-            if i < saved_forces.len() {
-                let (fs, tsp, tsy) = if rb.driven {
-                    (force_scale, torque_scale_pitch_roll, torque_scale_yaw)
-                } else {
-                    // Non-SuperSonic hover cars: scale torque the SAME as force
-                    // (physically consistent) instead of the SuperSonic-only
-                    // pitch/roll/yaw asymmetry that crushed levelling torque.
-                    (force_scale, force_scale, force_scale)
-                };
-                rb.force = [
-                    saved_forces[i].0[0]/fs + saved_step[i].0[0],
-                    saved_forces[i].0[1]/fs + saved_step[i].0[1],
-                    saved_forces[i].0[2]/fs + saved_step[i].0[2],
-                ];
-                rb.torque = [
-                    saved_forces[i].1[0]/tsp + saved_step[i].1[0],   // world X ≈ body pitch
-                    saved_forces[i].1[1]/tsp + saved_step[i].1[1],   // world Y ≈ body roll
-                    saved_forces[i].1[2]/tsy + saved_step[i].1[2],   // world Z ≈ body yaw
-                ];
-            }
+    for _ in 0..n_subs {
+        for rb in &mut state.rigid_bodies {
+            rb.force = rb.step_force;
+            rb.torque = rb.step_torque;
         }
 
         step_single(state, sub_dt);
@@ -1646,7 +1619,6 @@ pub fn step_native(state: &mut HavokPhysicsState, time_increment: f64, num_sub_s
     // `active=true`). The reference RigidBody.ShouldDeactivate exists but is
     // unwired; this is a velocity-based equivalent of its settle test.
     {
-        const SLEEP_DELAY: f64 = 0.5;
         let inv_s = if state.scale.abs() > 1e-10 { 1.0 / state.scale } else { 1.0 };
         let lin_thr2 = (0.1 * inv_s) * (0.1 * inv_s); // ~0.1 m/s, in display units
         let ang_thr2 = 0.05 * 0.05;                   // ~0.05 rad/s
@@ -1790,8 +1762,7 @@ fn record_contact(state: &mut HavokPhysicsState, c: &CollisionContact) {
 /// falling. Position-based so it's stable for a light body like the lamp.
 fn apply_cables(state: &mut HavokPhysicsState) {
     if state.cable_constraints.is_empty() { return; }
-    let cables = state.cable_constraints.clone();
-    for cable in &cables {
+    for cable in &state.cable_constraints {
         // Stale index: the owning body was deleted without the constraint being
         // reindexed (`reindex_after_body_removal` is the real fix). Skip rather
         // than panic — an out-of-bounds here takes down the whole player.
@@ -2046,7 +2017,7 @@ fn detect_all_collisions(state: &HavokPhysicsState, probe: Option<usize>) -> Vec
         if state.collision_meshes.is_empty() { break; }
         if probe.is_some_and(|index| index != bi) { continue; }
         let rb = &state.rigid_bodies[bi];
-        if rb.pinned || !rb.active || rb.inverse_mass <= 0.0 { continue; }
+        if rb.pinned || (integrated && !rb.active) || rb.inverse_mass <= 0.0 { continue; }
         if rb.resting_normal.is_some() && !rb.is_box && rb.sphere_radius.is_none() { continue; }
 
         // Per-body decision: a DRIVEN body (the SuperSonic / car-demo car, which
