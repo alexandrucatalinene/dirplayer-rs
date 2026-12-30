@@ -23,6 +23,41 @@ fn pair(x: f64) -> HavokPhysicsState {
 }
 
 #[test]
+fn exact_touch_wakes_a_sleeping_target_only_for_a_closing_impact() {
+    for sphere in [true, false] {
+        let mut s = pair(2.5);
+        if !sphere {
+            for b in &mut s.rigid_bodies {
+                b.sphere_radius = None;
+                b.is_box = true;
+            }
+        }
+        s.rigid_bodies[0].linear_velocity[0] = 4.0;
+        s.rigid_bodies[1].active = false;
+        s.rigid_bodies[1].sleep_countdown = 0.0;
+        step_native(&mut s, 0.125, 1);
+        assert!(s.rigid_bodies[1].active, "sphere: {sphere}");
+        assert!((s.rigid_bodies[1].linear_velocity[0] - 4.0 / 3.0).abs() < 1e-8);
+        assert_eq!(s.collision_list_cache.len(), 1);
+        s.rigid_bodies[0].linear_velocity = [0.; 3];
+        s.rigid_bodies[1].linear_velocity = [0.; 3];
+        s.rigid_bodies[1].active = false;
+        step_native(&mut s, 0.01, 1);
+        assert!(!s.rigid_bodies[1].active);
+        assert!(s.collision_list_cache.is_empty());
+    }
+}
+
+#[test]
+fn separating_overlap_does_not_report_an_incoming_impact() {
+    let mut s = pair(1.5);
+    s.rigid_bodies[0].linear_velocity[0] = -3.0;
+    step_native(&mut s, 0.01, 1);
+    assert_eq!(s.collision_list_cache[0].normal_rel_vel, 0.0);
+    assert_eq!(s.rigid_bodies[0].linear_velocity[0], -3.0);
+}
+
+#[test]
 fn spheres_without_scenery_exchange_momentum_and_wake() {
     for reverse in [false, true] {
         let mut s = pair(2.1);
