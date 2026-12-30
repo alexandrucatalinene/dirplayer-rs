@@ -560,7 +560,7 @@ pub fn find_ground_z(
 /// (closing) speed at a contact point for the collision callback's 5th argument.
 #[inline]
 pub fn body_point_velocity(rb: &crate::player::cast_member::HavokRigidBody, point: V3) -> V3 {
-    let r = [point[0] - rb.position[0], point[1] - rb.position[1], point[2] - rb.position[2]];
+    let r = contact_arm(rb, point);
     let w = rb.angular_velocity;
     [
         rb.linear_velocity[0] + w[1] * r[2] - w[2] * r[1],
@@ -1002,11 +1002,10 @@ fn interp_z(px: f64, py: f64, v0: V3, v1: V3, v2: V3) -> f64 {
 }
 
 // ============================================================
-// Collision resolution: PointRRResolver (400-iteration impulse solver)
-// From C# Collision.cs
+// Collision resolution
 // ============================================================
 
-const MAX_RESOLVER_ITERATIONS: usize = 400;
+const MAX_RESOLVER_ITERATIONS: usize = 16;
 /// Contact margin (Director units): generate contacts slightly before bodies
 /// actually overlap so a resting stack stays *coupled* (the resolver can carry
 /// friction + impulses between touching boxes and the floor) instead of each
@@ -1016,59 +1015,22 @@ const CONTACT_MARGIN: f64 = 2.0;
 /// Default ground material: friction=0.5, restitution=0.3
 const GROUND_FRICTION: f64 = 0.5;
 const GROUND_RESTITUTION: f64 = 0.3;
-/// Below this closing speed (Director units/s) a contact is treated as "resting":
-/// restitution is suppressed and the penetration-correction *driving impulse* is
-/// skipped, so a body sitting on a surface doesn't get pumped into a bounce.
 const REST_VEL_THRESHOLD: f64 = 10.0;
 
 /// Resolve collision contacts using iterative impulses.
 /// From PPC: resolveWithImpulses (0x5AAB0)
 fn resolve_contacts(state: &mut HavokPhysicsState, contacts: &[CollisionContact]) {
-    if contacts.is_empty() { return; }
-
-    let tolerance = state.tolerance;
-
-    for _iteration in 0..MAX_RESOLVER_ITERATIONS {
-        let mut all_converged = true;
-
+    for iteration in 0..MAX_RESOLVER_ITERATIONS {
         for contact in contacts {
-            // Compute impulse
-            let impulse = resolve_single_contact(state, contact);
-
-            // Apply impulse pair
-            apply_impulse_pair(state, impulse, contact);
-
-            // Apply driving impulse (penetration correction) only for
-            // anonymous terrain meshes.  For rigid-body-owned meshes the
-            // position correction after the resolver handles depenetration;
-            // applying driving impulse here injects energy into low-velocity
-            // bounces and causes runaway velocity growth.
-            //
-            // Also skip it for low-velocity (resting) terrain contacts: the
-            // post-resolver position correction already depenetrates them, and
-            // the driving impulse — which is strongest for the shallow contacts a
-            // resting body produces every substep — otherwise pumps energy in and
-            // makes a body sitting on the ground bounce (On the Run's car on the
-            // road). Genuine high-speed penetrations still get it.
-            if contact.body_b.is_none() && contact.normal_rel_vel >= REST_VEL_THRESHOLD {
-                apply_driving_impulse(state, contact, tolerance);
-            }
-
-            // Check convergence
-            let vn = compute_normal_rel_velocity(state, contact);
-            if vn < 0.0 { all_converged = false; }
+            resolve_single_contact(state, contact, iteration == 0);
         }
-
-        if all_converged { break; }
+        if contacts.iter().all(|c| compute_normal_rel_velocity(state, c) >= -1e-7) { break; }
     }
 }
 
-/// Compute impulse for a single contact.
-/// From PPC: resolveSingleContact (ComplexFrictionRRResolver, 0x58C30)
-fn resolve_single_contact(state: &HavokPhysicsState, contact: &CollisionContact) -> V3 {
-    let rel_vel = compute_rel_velocity(state, contact);
-    let vn = v3_dot(rel_vel, contact.normal);
-    if vn >= 0.0 { return [0.0; 3]; }
+fn resolve_single_contact(state: &mut HavokPhysicsState, contact: &CollisionContact, bounce: bool) {
+    let vn = compute_normal_rel_velocity(state, contact);
+    if vn >= 0.0 { return; }
 
     let rb_a = &state.rigid_bodies[contact.body_a];
     let (friction, restitution) = if let Some(b_idx) = contact.body_b {
@@ -1080,43 +1042,29 @@ fn resolve_single_contact(state: &HavokPhysicsState, contact: &CollisionContact)
         ((rb_a.friction * GROUND_FRICTION), (rb_a.restitution * GROUND_RESTITUTION))
     };
 
-    // Havok's bisection collision resolver loses a small amount of kinetic
-    // energy each bounce due to numerical integration.  Apply a 0.93× damping
-    // factor to match Director's observed bounce ratios (Properties demo Ball2:
-    // Director ratio ≈ 0.70, product restitution = 0.75, 0.75 × 0.93 ≈ 0.70).
     const COLLISION_ENERGY_LOSS: f64 = 0.93;
-    let restitution = restitution * COLLISION_ENERGY_LOSS;
+    let restitution = restitution.clamp(0.0, 1.0) * COLLISION_ENERGY_LOSS;
 
     // Suppress restitution for low-speed contacts to prevent jitter at rest.
     let is_resting = vn.abs() < REST_VEL_THRESHOLD;
-    let eff_restitution = if is_resting { 0.0 } else { restitution };
-    let target_vn = -eff_restitution * vn;
-    let eff_inv_mass = compute_effective_inverse_mass(state, contact);
-    if eff_inv_mass < 1e-10 { return [0.0; 3]; }
+    let eff_restitution = if is_resting || !bounce { 0.0 } else { restitution };
+    let inv_mass = compute_effective_inverse_mass(state, contact, contact.normal);
+    if inv_mass < 1e-10 { return; }
+    let magnitude = -(1.0 + eff_restitution) * vn / inv_mass;
+    apply_impulse_pair(state, v3_scale(contact.normal, magnitude), contact);
 
-    let normal_impulse_mag = (target_vn - vn) / eff_inv_mass;
-    let mut impulse = v3_scale(contact.normal, normal_impulse_mag);
-
-    // Friction (Coulomb cone). For SuperSonic-style driven scenes we skip it on
-    // resting contacts so the car can slide on tilted surfaces under gravity.
-    // For passive scenes we MUST apply it on resting contacts too, otherwise a
-    // crate that slides flat across the floor never slows down or stops. A
-    // driven body (the car) keeps the original skip-on-resting behaviour.
-    let passive = state.springs.is_empty()
-        && state.linear_dashpots.is_empty()
-        && state.angular_dashpots.is_empty()
-        && !state.rigid_bodies[contact.body_a].driven;
-    if friction > 0.0 && (!is_resting || passive) {
-        let tangent_vel = v3_sub(rel_vel, v3_scale(contact.normal, vn));
-        let tangent_speed = v3_len(tangent_vel);
-        if tangent_speed > 1e-6 {
-            let tangent_dir = v3_scale(tangent_vel, 1.0 / tangent_speed);
-            let max_friction = friction * normal_impulse_mag.abs();
-            let friction_mag = (tangent_speed / eff_inv_mass).min(max_friction);
-            impulse = v3_sub(impulse, v3_scale(tangent_dir, friction_mag));
-        }
+    let passive = passive_scene(state) && !state.rigid_bodies[contact.body_a].driven;
+    if friction <= 0.0 || (is_resting && !passive) { return; }
+    let velocity = compute_rel_velocity(state, contact);
+    let tangent = v3_sub(velocity, v3_scale(contact.normal, v3_dot(velocity, contact.normal)));
+    let speed = v3_len(tangent);
+    if speed <= 1e-6 { return; }
+    let direction = v3_scale(tangent, 1.0 / speed);
+    let tangent_mass = compute_effective_inverse_mass(state, contact, direction);
+    if tangent_mass > 1e-10 {
+        let drag = (speed / tangent_mass).min(friction * magnitude);
+        apply_impulse_pair(state, v3_scale(direction, -drag), contact);
     }
-    impulse
 }
 
 /// Apply impulse to both bodies. Body A gets +impulse, Body B gets -impulse.
@@ -1129,7 +1077,7 @@ fn apply_impulse_pair(state: &mut HavokPhysicsState, impulse: V3, contact: &Coll
         let rb = &mut state.rigid_bodies[contact.body_a];
         if !rb.pinned && rb.inverse_mass > 0.0 {
             rb.linear_velocity = v3_add(rb.linear_velocity, v3_scale(impulse, rb.inverse_mass));
-            let r = v3_sub(contact.point, rb.position);
+            let r = contact_arm(rb, contact.point);
             let t = v3_cross(r, impulse);
             let ang_impulse = mat3_transform(world_inv_inertia(rb), t);
             rb.angular_velocity = v3_add(rb.angular_velocity, ang_impulse);
@@ -1141,7 +1089,7 @@ fn apply_impulse_pair(state: &mut HavokPhysicsState, impulse: V3, contact: &Coll
         if !rb.pinned && rb.inverse_mass > 0.0 {
             let neg = v3_neg(impulse);
             rb.linear_velocity = v3_add(rb.linear_velocity, v3_scale(neg, rb.inverse_mass));
-            let r = v3_sub(contact.point, rb.position);
+            let r = contact_arm(rb, contact.point);
             let t = v3_cross(r, neg);
             let ang_impulse = mat3_transform(world_inv_inertia(rb), t);
             rb.angular_velocity = v3_add(rb.angular_velocity, ang_impulse);
@@ -1149,49 +1097,18 @@ fn apply_impulse_pair(state: &mut HavokPhysicsState, impulse: V3, contact: &Coll
     }
 }
 
-/// Apply penetration-correction driving impulse.
-/// From PPC: applyDrivingImpulse (0x5AD90)
-fn apply_driving_impulse(state: &mut HavokPhysicsState, contact: &CollisionContact, driving_scale: f64) {
-    if driving_scale <= 0.0 { return; }
-    let scaled_factor = 2.0 * driving_scale;
-    let t = (scaled_factor - contact.depth) / scaled_factor;
-    if t <= 0.0 || t >= 1.0 { return; }
-    let correction = driving_scale / 4.0;
-    let vn = compute_normal_rel_velocity(state, contact);
-    if vn <= 0.0 { return; }
-    let driving_mag = t * t * correction;
-    let driving_impulse = v3_scale(contact.normal, driving_mag);
-
-    // Body A
-    {
-        let rb = &mut state.rigid_bodies[contact.body_a];
-        if !rb.pinned && rb.inverse_mass > 0.0 {
-            let scaled = v3_scale(driving_impulse, rb.mass);
-            rb.linear_velocity = v3_add(rb.linear_velocity, v3_scale(scaled, rb.inverse_mass));
-            let r = v3_sub(contact.point, rb.position);
-            rb.angular_velocity = v3_add(rb.angular_velocity, mat3_transform(world_inv_inertia(rb), v3_cross(r, scaled)));
-        }
-    }
-    // Body B
-    if let Some(b_idx) = contact.body_b {
-        let rb = &mut state.rigid_bodies[b_idx];
-        if !rb.pinned && rb.inverse_mass > 0.0 {
-            let neg_scaled = v3_neg(v3_scale(driving_impulse, rb.mass));
-            rb.linear_velocity = v3_add(rb.linear_velocity, v3_scale(neg_scaled, rb.inverse_mass));
-            let r = v3_sub(contact.point, rb.position);
-            rb.angular_velocity = v3_add(rb.angular_velocity, mat3_transform(world_inv_inertia(rb), v3_cross(r, neg_scaled)));
-        }
-    }
+fn contact_arm(rb: &HavokRigidBody, point: V3) -> V3 {
+    v3_sub(point, v3_add(rb.position, rb.center_of_mass))
 }
 
 /// Compute relative velocity at contact point (velA - velB).
 fn compute_rel_velocity(state: &HavokPhysicsState, contact: &CollisionContact) -> V3 {
     let vel_a = if !state.rigid_bodies[contact.body_a].pinned {
-        get_point_velocity(&state.rigid_bodies[contact.body_a], contact.point)
+        body_point_velocity(&state.rigid_bodies[contact.body_a], contact.point)
     } else { [0.0; 3] };
     let vel_b = if let Some(b_idx) = contact.body_b {
         if !state.rigid_bodies[b_idx].pinned {
-            get_point_velocity(&state.rigid_bodies[b_idx], contact.point)
+            body_point_velocity(&state.rigid_bodies[b_idx], contact.point)
         } else { [0.0; 3] }
     } else { [0.0; 3] };
     v3_sub(vel_a, vel_b)
@@ -1201,32 +1118,14 @@ fn compute_normal_rel_velocity(state: &HavokPhysicsState, contact: &CollisionCon
     v3_dot(compute_rel_velocity(state, contact), contact.normal)
 }
 
-/// Effective inverse mass at contact along normal.
-/// From C# Collision.cs — ComputeEffectiveInverseMass
-fn compute_effective_inverse_mass(state: &HavokPhysicsState, contact: &CollisionContact) -> f64 {
-    let n = contact.normal;
-    let mut result = 0.0;
-    // Body A
-    let rb_a = &state.rigid_bodies[contact.body_a];
-    if !rb_a.pinned {
-        result += rb_a.inverse_mass;
-        let r = v3_sub(contact.point, rb_a.position);
-        let rxn = v3_cross(r, n);
-        let ang_contrib = v3_cross(mat3_transform(world_inv_inertia(rb_a), rxn), r);
-        result += v3_dot(n, ang_contrib);
-    }
-    // Body B
-    if let Some(b_idx) = contact.body_b {
-        let rb_b = &state.rigid_bodies[b_idx];
-        if !rb_b.pinned {
-            result += rb_b.inverse_mass;
-            let r = v3_sub(contact.point, rb_b.position);
-            let rxn = v3_cross(r, n);
-            let ang_contrib = v3_cross(mat3_transform(world_inv_inertia(rb_b), rxn), r);
-            result += v3_dot(n, ang_contrib);
-        }
-    }
-    result
+fn compute_effective_inverse_mass(state: &HavokPhysicsState, contact: &CollisionContact, n: V3) -> f64 {
+    let contribution = |rb: &HavokRigidBody| {
+        if rb.pinned || rb.inverse_mass <= 0.0 { return 0.0; }
+        let arm = v3_cross(contact_arm(rb, contact.point), n);
+        rb.inverse_mass + v3_dot(arm, mat3_transform(world_inv_inertia(rb), arm))
+    };
+    contribution(&state.rigid_bodies[contact.body_a])
+        + contact.body_b.map_or(0.0, |i| contribution(&state.rigid_bodies[i]))
 }
 
 /// World-frame inverse inertia: R · Iinv_body · Rᵀ.
@@ -1533,21 +1432,11 @@ fn integrate_body(rb: &mut crate::player::cast_member::HavokRigidBody, dt: f64) 
     for i in 0..3 { rb.angular_velocity[i] += ang_accel[i] * dt; }
 }
 
-/// Save body state for rollback (bisection).
-/// From x86: sub_100154C0
 fn save_body_state(rb: &mut crate::player::cast_member::HavokRigidBody) {
     rb.saved_position = rb.position;
     rb.saved_orientation = rb.orientation;
     rb.saved_linear_velocity = rb.linear_velocity;
     rb.saved_angular_velocity = rb.angular_velocity;
-}
-
-/// Restore saved body state (rollback).
-fn restore_body_state(rb: &mut crate::player::cast_member::HavokRigidBody) {
-    rb.position = rb.saved_position;
-    rb.orientation = rb.saved_orientation;
-    rb.linear_velocity = rb.saved_linear_velocity;
-    rb.angular_velocity = rb.saved_angular_velocity;
 }
 
 // ============================================================
@@ -1578,13 +1467,7 @@ fn update_axis_angle_from_orientation(rb: &mut crate::player::cast_member::Havok
 
 // ============================================================
 // Main physics step
-// From C# World.cs — Step + StepSingle (bisection)
 // ============================================================
-
-/// Minimum timestep for bisection. Below this, resolve with impulses.
-const MIN_BISECTION_DT: f64 = 0.00001;
-/// Maximum bisection retries.
-const MAX_BISECTION_RETRIES: usize = 30;
 
 pub fn step_native(state: &mut HavokPhysicsState, time_increment: f64, num_sub_steps: i32) {
     state.collision_list_cache.clear();
@@ -1785,203 +1668,106 @@ pub fn step_native(state: &mut HavokPhysicsState, time_increment: f64, num_sub_s
     state.sim_time += time_increment;
 }
 
-/// Single substep with bisection collision handling.
-/// From x86: sub_100175C0
+fn passive_scene(state: &HavokPhysicsState) -> bool {
+    state.springs.is_empty() && state.linear_dashpots.is_empty() && state.angular_dashpots.is_empty()
+}
+
+fn skip_hover_surface(rb: &HavokRigidBody, passive: bool, normal: V3, owner: Option<usize>) -> bool {
+    normal[2] > 0.7 && owner.is_none() && !passive && rb.friction.abs() >= 1e-6
+        && (rb.received_force || (!rb.is_box && rb.sphere_radius.is_none()))
+}
+
 fn step_single(state: &mut HavokPhysicsState, dt: f64) {
-    let mut remaining = dt;
-    let mut retries = 0;
+    if dt <= 0.0 { return; }
+    apply_gravity(state);
+    apply_drag(state);
+    apply_springs(state, dt);
+    apply_linear_dashpots(state, dt);
+    apply_angular_dashpots(state, dt);
+    for rb in &mut state.rigid_bodies {
+        if rb.pinned || !rb.active { continue; }
+        save_body_state(rb);
+        integrate_body(rb, dt);
+    }
+    apply_cables(state);
+    dynamic::sweep_terrain(state, dt);
+    apply_ground_constraints(state);
+    apply_surface_contacts(state, dt);
+    let contacts = detect_all_collisions(state, None);
+    if contacts.is_empty() { return; }
+    resolve_contacts(state, &contacts);
+    for c in &contacts {
+        record_contact(state, c);
+        if c.depth <= 0.0 { continue; }
+        let b_dynamic = match c.body_b {
+            Some(j) => !state.rigid_bodies[j].pinned && state.rigid_bodies[j].inverse_mass > 0.0,
+            None => false,
+        };
 
-    // Passive scenes (standard Havok behaviour: no Lingo springs/dashpots and no
-    // hover/drive-forced body) use discrete collision: integrate the full step,
-    // then resolve + depenetrate. The bisection rollback path rolls back ALL
-    // bodies on ANY collision, which for a pile of resting bodies starves the
-    // simulation of time and freezes it. Bisection stays on for driven scenes
-    // (the SuperSonic car was tuned against it).
-    let passive = state.springs.is_empty()
-        && state.linear_dashpots.is_empty()
-        && state.angular_dashpots.is_empty()
-        && !state.rigid_bodies.iter().any(|rb| rb.driven);
-
-    while remaining > MIN_BISECTION_DT * 0.1 {
-        // Phase 1: Save state for rollback
-        for rb in &mut state.rigid_bodies {
-            if !rb.pinned && rb.active {
-                save_body_state(rb);
+        if b_dynamic {
+            let j = c.body_b.unwrap();
+            state.rigid_bodies[c.body_a].active = true;
+            state.rigid_bodies[j].active = true;
+            let ia = state.rigid_bodies[c.body_a].inverse_mass;
+            let ib = state.rigid_bodies[j].inverse_mass;
+            let isum = ia + ib;
+            if isum <= 0.0 { continue; }
+            let fa = ia / isum;
+            let fb = ib / isum;
+            for k in 0..3 {
+                state.rigid_bodies[c.body_a].position[k] += c.normal[k] * c.depth * fa;
+                state.rigid_bodies[j].position[k]        -= c.normal[k] * c.depth * fb;
             }
+            continue;
         }
 
-        // Phase 2: Apply gravity
-        apply_gravity(state);
-
-        // Phase 3: Apply actions (drag, springs, dashpots)
-        apply_drag(state);
-        apply_springs(state, remaining);
-        apply_linear_dashpots(state, remaining);
-        apply_angular_dashpots(state, remaining);
-
-        // Phase 4: Integrate all bodies (Forward Euler with quaternion)
-        for rb in &mut state.rigid_bodies {
-            integrate_body(rb, remaining);
-        }
-
-        // Phase 4a: Cable / point-to-point constraints (pendulum hang+swing).
-        apply_cables(state);
-
-        // Phase 4b: Ground constraint (resting contacts)
-        apply_ground_constraints(state);
-
-        // Phase 4c: Surface contact constraint — keep bodies resting on
-        // rigid-body-owned collision meshes (tilted surfaces, ground planes).
-        // Without this, gravity's normal component pulls the body into the
-        // surface each substep, triggering bisection+impulse repeatedly
-        // instead of smooth sliding.
-        apply_surface_contacts(state, remaining);
-
-        // Phase 5: Detect transient collisions (body vs static mesh)
-        let contacts = detect_all_collisions(state, None);
-        let has_collisions = !contacts.is_empty();
-        let needs_bisection = contacts.iter().any(|c| {
-            let body = &state.rigid_bodies[c.body_a];
-            if c.body_b.is_some_and(|b| !state.rigid_bodies[b].pinned) { return true; }
-            if body.is_box || body.sphere_radius.is_some() { return false; }
-            !uses_hull_support(body) || c.normal_rel_vel >= REST_VEL_THRESHOLD
-        });
-
-        if !passive && needs_bisection && remaining > MIN_BISECTION_DT && retries < MAX_BISECTION_RETRIES {
-            // Collision detected — rollback and bisect
-            for rb in &mut state.rigid_bodies {
-                if !rb.pinned && rb.active {
-                    restore_body_state(rb);
-                }
+        let ground_friction = c.body_b
+            .map(|idx| state.rigid_bodies[idx].friction)
+            .unwrap_or(0.5);
+        let rb = &mut state.rigid_bodies[c.body_a];
+        if !rb.pinned && rb.inverse_mass > 0.0 {
+            let vn = rb.linear_velocity[0] * c.normal[0]
+                   + rb.linear_velocity[1] * c.normal[1]
+                   + rb.linear_velocity[2] * c.normal[2];
+            let push = c.depth;
+            rb.position[0] += c.normal[0] * push;
+            rb.position[1] += c.normal[1] * push;
+            rb.position[2] += c.normal[2] * push;
+            if vn < 0.0 {
+                rb.linear_velocity[0] -= vn * c.normal[0];
+                rb.linear_velocity[1] -= vn * c.normal[1];
+                rb.linear_velocity[2] -= vn * c.normal[2];
             }
-            remaining *= 0.5;
-            if remaining < MIN_BISECTION_DT { remaining = MIN_BISECTION_DT; }
-            retries += 1;
-        } else {
-            if has_collisions {
-                // Can't bisect further — resolve with impulses (PointRRResolver)
-                resolve_contacts(state, &contacts);
-
-                // Position correction: push bodies out of penetration so they
-                // don't immediately re-collide on the next substep (which would
-                // trigger a global bisection rollback including bodies that are
-                // already bouncing away).
-                for c in &contacts {
-                    if c.depth <= 0.0 { continue; }
-
-                    // Is body_b another DYNAMIC body (box-vs-box)? Then split the
-                    // depenetration and the relative normal-velocity removal
-                    // between the two by inverse mass, so a stack settles without
-                    // either box being shoved through its neighbour or the floor.
-                    let b_dynamic = match c.body_b {
-                        Some(j) => !state.rigid_bodies[j].pinned && state.rigid_bodies[j].inverse_mass > 0.0,
-                        None => false,
-                    };
-
-                    if b_dynamic {
-                        let j = c.body_b.unwrap();
-                        // A moving body that penetrates a sleeping one wakes it,
-                        // so the impact propagates through the stack.
-                        state.rigid_bodies[c.body_a].active = true;
-                        state.rigid_bodies[j].active = true;
-                        let ia = state.rigid_bodies[c.body_a].inverse_mass;
-                        let ib = state.rigid_bodies[j].inverse_mass;
-                        let isum = ia + ib;
-                        if isum <= 0.0 { continue; }
-                        let fa = ia / isum;
-                        let fb = ib / isum;
-                        for k in 0..3 {
-                            state.rigid_bodies[c.body_a].position[k] += c.normal[k] * c.depth * fa;
-                            state.rigid_bodies[j].position[k]        -= c.normal[k] * c.depth * fb;
-                        }
-                        let va = state.rigid_bodies[c.body_a].linear_velocity;
-                        let vb = state.rigid_bodies[j].linear_velocity;
-                        let rvn = (va[0]-vb[0])*c.normal[0] + (va[1]-vb[1])*c.normal[1] + (va[2]-vb[2])*c.normal[2];
-                        if rvn < 0.0 {
-                            for k in 0..3 {
-                                state.rigid_bodies[c.body_a].linear_velocity[k] -= rvn * fa * c.normal[k];
-                                state.rigid_bodies[j].linear_velocity[k]        += rvn * fb * c.normal[k];
-                            }
-                        }
-                        continue;
-                    }
-
-                    // Static / fixed-body contact: push body_a out fully.
-                    let ground_friction = c.body_b
-                        .map(|idx| state.rigid_bodies[idx].friction)
-                        .unwrap_or(0.5);
-                    let rb = &mut state.rigid_bodies[c.body_a];
-                    if !rb.pinned && rb.inverse_mass > 0.0 {
-                        let vn = rb.linear_velocity[0] * c.normal[0]
-                               + rb.linear_velocity[1] * c.normal[1]
-                               + rb.linear_velocity[2] * c.normal[2];
-                        let push = c.depth;
-                        rb.position[0] += c.normal[0] * push;
-                        rb.position[1] += c.normal[1] * push;
-                        rb.position[2] += c.normal[2] * push;
-                        // Remove the INTO-surface velocity whatever its magnitude.
-                        // The old `vn.abs() < 10.0` gate only cancelled slow
-                        // contacts, so a body arriving fast kept its entire normal
-                        // velocity: position was pushed out of penetration but the
-                        // velocity that caused it was left intact, and it simply
-                        // ploughed on. Age of Speed's car contacts the road at
-                        // impact speeds of 20-1400 (measured), so it was never
-                        // arrested — first contact lands at ride height 27.5, right
-                        // where Director stops, and the car still sank to 8.3 with
-                        // contacts firing the whole way.
-                        //
-                        // Only INWARD motion (vn < 0) is removed; a separating
-                        // contact is left alone so bodies can still leave a surface.
-                        if vn < 0.0 {
-                            rb.linear_velocity[0] -= vn * c.normal[0];
-                            rb.linear_velocity[1] -= vn * c.normal[1];
-                            rb.linear_velocity[2] -= vn * c.normal[2];
-                        }
-                        // Resting contact only for a body resting on another
-                        // body's OWNED static mesh (SuperSonic car on terrain).
-                        if c.body_b.is_some() && c.face.is_some() && c.normal[2] > 0.01
-                            && vn > -10.0 && vn <= 1e-6 && !uses_hull_support(rb) {
-                            if let Some(m) = c.mesh_index.and_then(|i| state.collision_meshes.get(i)) {
-                                rb.resting_normal = Some(crate::player::cast_member::RestingContact {
-                                    face: c.face.and_then(|indices| m.triangle(indices)),
-                                    normal: c.normal,
-                                    plane_point: c.point,
-                                    ground_friction,
-                                    aabb_min: m.aabb_min,
-                                    aabb_max: m.aabb_max,
-                                });
-                            }
-                        }
-                    }
-                }
-
-                // Record collision list for Lingo readback
-                state.collision_list_cache.clear();
-                for c in &contacts {
-                    let body_a_name = state.rigid_bodies[c.body_a].name.clone();
-                    // Name the contact partner. For a body-vs-body contact use the
-                    // other rigid body's name; for a static-mesh contact fall back
-                    // to the collision mesh's own name (the real surface model,
-                    // e.g. "GraficaStradaZona01") so Lingo callbacks that classify
-                    // the ground by name (cd[2] contains "strada"/"marciapiede"/…)
-                    // work. Only when neither is known do we emit "ground".
-                    let body_b_name = c.body_b
-                        .map(|i| state.rigid_bodies[i].name.clone())
-                        .or_else(|| c.mesh_index
-                            .and_then(|mi| state.collision_meshes.get(mi))
-                            .map(|m| m.name.clone()))
-                        .unwrap_or_else(|| BuiltInSymbol::Ground.into());
-                    state.collision_list_cache.push(crate::player::cast_member::HavokCollisionInfo {
-                        body_a: body_a_name,
-                        body_b: body_b_name,
-                        point: c.point,
+            if c.body_b.is_some() && c.face.is_some() && c.normal[2] > 0.01
+                && vn > -10.0 && vn <= 1e-6 && !uses_hull_support(rb) {
+                if let Some(m) = c.mesh_index.and_then(|i| state.collision_meshes.get(i)) {
+                    rb.resting_normal = Some(crate::player::cast_member::RestingContact {
+                        face: c.face.and_then(|indices| m.triangle(indices)),
                         normal: c.normal,
-                        normal_rel_vel: c.normal_rel_vel,
+                        plane_point: c.point,
+                        ground_friction,
+                        aabb_min: m.aabb_min,
+                        aabb_max: m.aabb_max,
                     });
                 }
             }
-            break;
         }
+    }
+}
+
+fn record_contact(state: &mut HavokPhysicsState, c: &CollisionContact) {
+    let body_a = state.rigid_bodies[c.body_a].name;
+    let body_b = c.body_b.map(|i| state.rigid_bodies[i].name)
+        .or_else(|| c.mesh_index.map(|i| state.collision_meshes[i].name))
+        .unwrap_or_else(|| BuiltInSymbol::Ground.into());
+    let hit = crate::player::cast_member::HavokCollisionInfo {
+        body_a, body_b, point: c.point, normal: c.normal, normal_rel_vel: c.normal_rel_vel,
+    };
+    if let Some(previous) = state.collision_list_cache.iter_mut()
+        .find(|h| h.body_a == body_a && h.body_b == body_b) {
+        if hit.normal_rel_vel >= previous.normal_rel_vel { *previous = hit; }
+    } else {
+        state.collision_list_cache.push(hit);
     }
 }
 
@@ -2248,9 +2034,7 @@ fn detect_all_collisions(state: &HavokPhysicsState, probe: Option<usize>) -> Vec
     // SuperSonic-style scenes register dashpots/springs and instead drive
     // ground contact from Lingo hover forces, so for those we keep skipping the
     // upward-facing static-ground contacts (handled by the ground constraint).
-    let passive_scene = state.springs.is_empty()
-        && state.linear_dashpots.is_empty()
-        && state.angular_dashpots.is_empty();
+    let passive_scene = passive_scene(state);
 
     for bi in 0..state.rigid_bodies.len() {
         let rb = &state.rigid_bodies[bi];
@@ -2313,9 +2097,7 @@ fn detect_all_collisions(state: &HavokPhysicsState, probe: Option<usize>) -> Vec
             // chassis along the road continuously — 1619 of its 1681 contacts carry
             // normal.z ~ 0.995. Discarding those left the hull with no floor, so the
             // car sank through the loop instead of resting on the track.
-            let frictionless = rb.friction.abs() < 1e-6;
-            if c.normal[2] > 0.7 && c.body_b.is_none() && !body_passive && !frictionless
-                && (rb.received_force || (!rb.is_box && rb.sphere_radius.is_none())) { continue; }
+            if skip_hover_surface(rb, body_passive, c.normal, c.body_b) { continue; }
             if best.as_ref().map_or(true, |b| c.depth > b.depth) {
                 best = Some(c);
             }
