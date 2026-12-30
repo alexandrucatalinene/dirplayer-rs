@@ -54,7 +54,7 @@ pub fn body_blocked_at(state: &mut HavokPhysicsState, body_idx: usize, pos: V3, 
     let involves = |c: &CollisionContact| c.body_a == body_idx || c.body_b == Some(body_idx);
     let blocked = {
         let s: &HavokPhysicsState = state;
-        detect_all_collisions(s).iter().any(|c| involves(c) && c.depth > tol)
+        detect_all_collisions(s, false).iter().any(|c| involves(c) && c.depth > tol)
             || detect_body_body_collisions(s).iter().any(|c| involves(c) && c.depth > tol)
     };
     state.rigid_bodies[body_idx].position = saved_pos;
@@ -578,10 +578,17 @@ pub fn detect_body_contacts(
     meshes: &[CollisionMesh], pos: V3, half_extents: V3, body_idx: usize, tolerance: f64, passive: bool,
     bodies: &[crate::player::cast_member::HavokRigidBody],
 ) -> Vec<CollisionContact> {
+    body_contacts(meshes, pos, half_extents, body_idx, tolerance, passive, bodies, None)
+}
+
+fn body_contacts(
+    meshes: &[CollisionMesh], pos: V3, half_extents: V3, body_idx: usize, tolerance: f64, passive: bool,
+    bodies: &[HavokRigidBody], previous: Option<V3>,
+) -> Vec<CollisionContact> {
     let body = &bodies[body_idx];
     let hull_support = uses_hull_support(body);
     let primitive = body.is_box || body.sphere_radius.is_some();
-    let pos = v3_add(pos, primitive_offset(body));
+    let pos = v3_add(pos, terrain_offset(body, body.orientation));
     let max_r = if hull_support {
         body.collision_hull_local.iter().copied().map(v3_len_sq).fold(0.0, f64::max).sqrt()
     } else if body.is_box {
@@ -623,8 +630,16 @@ pub fn detect_body_contacts(
             let mut normal = v3_normalized(v3_cross(v3_sub(v1, v0), v3_sub(v2, v0)));
             if v3_len_sq(normal) < 1e-10 { continue; }
             let mut dist = v3_dot(v3_sub(pos, v0), normal);
-            if !passive && dist.abs() > max_r { continue; }
-            if (hull_support || primitive) && dist < 0.0 {
+            if (!passive || hull_support || primitive) && dist.abs() > max_r { continue; }
+            let mut side = dist;
+            if let Some(start) = previous {
+                let before = v3_dot(v3_sub(start, v0), normal);
+                if before.abs() > 1e-8 && before * dist <= 0.0 {
+                    let crossing = v3_add(start, v3_scale(v3_sub(pos, start), before / (before - dist)));
+                    if pt_in_tri_3d(crossing, v0, v1, v2) { side = before; }
+                }
+            }
+            if (hull_support || primitive) && side < 0.0 {
                 normal = v3_neg(normal);
                 dist = -dist;
             }
@@ -1824,7 +1839,7 @@ fn step_single(state: &mut HavokPhysicsState, dt: f64) {
         apply_surface_contacts(state, remaining);
 
         // Phase 5: Detect transient collisions (body vs static mesh)
-        let contacts = detect_all_collisions(state);
+        let contacts = detect_all_collisions(state, true);
         let has_collisions = !contacts.is_empty();
         let needs_bisection = contacts.iter().any(|c| {
             let body = &state.rigid_bodies[c.body_a];
@@ -2017,7 +2032,7 @@ fn apply_ground_constraints(state: &mut HavokPhysicsState) {
         if body.pinned || !body.active || body.inverse_mass <= 0.0 {
             continue;
         }
-        let offset = primitive_offset(body);
+        let offset = terrain_offset(body, body.orientation);
         let pos = v3_add(body.position, offset);
         let below_origin = terrain_support(body, [0.0, 0.0, 1.0]).unwrap_or(state.ground_body_half_z);
 
@@ -2115,7 +2130,7 @@ fn apply_surface_contacts(state: &mut HavokPhysicsState, dt: f64) {
         let n = rc.normal;
         let body_radius = terrain_support(body, n).unwrap_or_else(|| he[0].max(he[1]).max(he[2]));
         let eff_radius = body_radius + state.tolerance;
-        let offset = primitive_offset(body);
+        let offset = terrain_offset(body, body.orientation);
         let pos = v3_add(body.position, offset);
 
         let distance = v3_dot(v3_sub(pos, rc.plane_point), n);
@@ -2253,10 +2268,16 @@ fn uses_hull_support(body: &HavokRigidBody) -> bool {
     !body.is_box && body.sphere_radius.is_none() && !body.collision_hull_local.is_empty()
 }
 
-fn primitive_offset(body: &HavokRigidBody) -> V3 {
-    if !body.is_box && body.sphere_radius.is_none() { return [0.0; 3]; }
-    let relative = v3_sub(body.primitive_center, body.center_of_mass);
-    v3_add(body.center_of_mass, quat_rotate_v(body.orientation, relative))
+fn terrain_offset(body: &HavokRigidBody, orientation: Quat) -> V3 {
+    let center = if body.is_box || body.sphere_radius.is_some() {
+        body.primitive_center
+    } else if uses_hull_support(body) {
+        [0.0; 3]
+    } else {
+        return [0.0; 3];
+    };
+    let relative = v3_sub(center, body.center_of_mass);
+    v3_add(body.center_of_mass, quat_rotate_v(orientation, relative))
 }
 
 fn terrain_support(body: &HavokRigidBody, normal: V3) -> Option<f64> {
@@ -2271,7 +2292,7 @@ fn terrain_support(body: &HavokRigidBody, normal: V3) -> Option<f64> {
 }
 
 /// Detect all transient collisions (body vs static mesh walls/obstacles).
-fn detect_all_collisions(state: &HavokPhysicsState) -> Vec<CollisionContact> {
+fn detect_all_collisions(state: &HavokPhysicsState, integrated: bool) -> Vec<CollisionContact> {
     if state.collision_meshes.is_empty() { return Vec::new(); }
 
     let mut all_contacts = Vec::new();
@@ -2303,8 +2324,9 @@ fn detect_all_collisions(state: &HavokPhysicsState) -> Vec<CollisionContact> {
         // ram a rising loop wall the real hull clears. Everything else keeps the
         // box-support narrow phase it was tuned against.
         let contacts = if rb.received_force && uses_hull_support(rb) {
+            let origin = v3_add(rb.position, terrain_offset(rb, rb.orientation));
             let hull_world: Vec<V3> = rb.collision_hull_local.iter()
-                .map(|l| v3_add(rb.position, quat_rotate_v(rb.orientation, *l)))
+                .map(|l| v3_add(origin, quat_rotate_v(rb.orientation, *l)))
                 .collect();
             detect_hull_contacts(&state.collision_meshes, &hull_world, bi, state.tolerance, &state.rigid_bodies)
         } else {
@@ -2317,7 +2339,11 @@ fn detect_all_collisions(state: &HavokPhysicsState) -> Vec<CollisionContact> {
             } else {
                 rb.position
             };
-            detect_body_contacts(&state.collision_meshes, center, he, bi, state.tolerance, body_passive, &state.rigid_bodies)
+            let previous = (integrated && (rb.is_box || rb.sphere_radius.is_some())).then(|| {
+                v3_add(rb.saved_position, terrain_offset(rb, rb.saved_orientation))
+            });
+            body_contacts(&state.collision_meshes, center, he, bi, state.tolerance, body_passive,
+                &state.rigid_bodies, previous)
         };
         // Keep only the deepest contact per body to avoid duplicate impulses
         // from coplanar triangles (e.g. two triangles forming a box face).
