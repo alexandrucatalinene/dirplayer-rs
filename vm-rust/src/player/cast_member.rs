@@ -2116,6 +2116,7 @@ impl Default for HavokCorrector {
 
 #[derive(Clone, Debug)]
 pub struct RestingContact {
+    pub owner: Option<Symbol>,
     pub face: Option<[[f64; 3]; 3]>,
     pub normal: [f64; 3],
     pub plane_point: [f64; 3],
