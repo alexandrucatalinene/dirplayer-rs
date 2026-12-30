@@ -212,6 +212,59 @@ fn rotated_hulls_follow_the_rendered_mass_pivot() {
 }
 
 #[test]
+fn a_hard_hull_impact_does_not_consume_another_bodys_time_or_force() {
+    let mut s = chassis_on_track(true, 0.6);
+    s.rigid_bodies[1].linear_velocity[2] = -30.0;
+    let mut free = HavokRigidBody::new_movable(BuiltInSymbol::RigidBody.into(), 2.0, true);
+    free.position[2] = 100.0;
+    free.linear_velocity[0] = 5.0;
+    free.step_force[0] = 8.0;
+    s.rigid_bodies.push(free);
+    step_native(&mut s, 0.01, 1);
+    assert!(!s.collision_list_cache.is_empty());
+    assert!((s.rigid_bodies[2].position[0] - 0.05).abs() < 1e-8);
+    assert!((s.rigid_bodies[2].linear_velocity[0] - 5.04).abs() < 1e-8);
+    assert!((s.rigid_bodies[2].linear_velocity[2] + 0.9081).abs() < 1e-8);
+}
+
+#[test]
+fn fast_shapes_cannot_skip_a_thin_surface_in_either_direction() {
+    for kind in 0..3 {
+        for side in [-1.0, 1.0] {
+            let mut s = chassis_on_track(false, 5.0 * side);
+            s.gravity = [0.0; 3];
+            let b = &mut s.rigid_bodies[1];
+            if kind == 0 { b.sphere_radius = Some(0.5); }
+            if kind == 1 { b.is_box = true; }
+            b.linear_velocity[2] = -1000.0 * side;
+            step_native(&mut s, 0.01, 1);
+            assert_eq!(s.collision_list_cache.len(), 1, "kind {kind} side {side}");
+            assert!(s.rigid_bodies[1].position[2] * side > 0.0);
+            assert!(s.rigid_bodies[1].linear_velocity[2] * side >= -1e-6);
+            assert!(s.collision_list_cache[0].normal[2] * side > 0.99);
+        }
+    }
+}
+
+#[test]
+fn a_sweep_misses_empty_space_and_hits_the_nearest_face_first() {
+    let mut s = sphere_on_track(5.0);
+    s.gravity = [0.0; 3];
+    let mesh = &mut s.collision_meshes[0];
+    mesh.vertices.extend([[-20., -20., 2.], [20., -20., 2.], [0., 20., 2.]]);
+    mesh.triangles.push([3, 5, 4]);
+    mesh.compute_aabb();
+    s.rigid_bodies[1].position[0] = 18.0;
+    s.rigid_bodies[1].linear_velocity[2] = -1000.0;
+    step_native(&mut s, 0.01, 1);
+    assert!(s.collision_list_cache.is_empty());
+    s.rigid_bodies[1].position = [0., 0., 5.];
+    step_native(&mut s, 0.01, 1);
+    assert!((s.rigid_bodies[1].position[2] - 2.8).abs() < 1e-5);
+    assert_eq!(s.collision_list_cache.len(), 1);
+}
+
+#[test]
 fn upward_velocity_releases_a_cached_floor() {
     let mut state = sphere_on_track(0.75);
     step_native(&mut state, 0.01, 1);
