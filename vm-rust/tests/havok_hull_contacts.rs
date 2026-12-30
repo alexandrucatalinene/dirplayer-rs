@@ -103,6 +103,59 @@ fn a_contact_is_not_reported_again_after_the_chassis_moves_away() {
 }
 
 #[test]
+fn small_box_falls_without_being_lifted_to_vehicle_height() {
+    let mut state = chassis_on_track(false, 2.0);
+    let body = &mut state.rigid_bodies[1];
+    body.collision_hull_local.clear();
+    body.is_box = true;
+    body.inertia_half_extents = [0.3, 0.3, 0.5];
+    body.linear_velocity[2] = -1.0;
+
+    step_native(&mut state, 0.0254, 5);
+    let height = state.rigid_bodies[1].position[2];
+    assert!((1.9..2.0).contains(&height), "box height: {height}");
+}
+
+#[test]
+fn flat_ground_uses_rotated_box_support_and_preserves_unknown_clearance() {
+    let mut state = HavokPhysicsState {
+        ground_z: 0.0,
+        ground_body_half_z: 4.0,
+        gravity: [0.0; 3],
+        ..Default::default()
+    };
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    for rotation in [[1.0, 0.0, 0.0, 0.0], [s, 0.0, s, 0.0]] {
+        let mut body = HavokRigidBody::new_movable(BuiltInSymbol::Model.into(), 1.0, true);
+        body.is_box = true;
+        body.orientation = rotation;
+        body.inertia_half_extents = [6.0, 1.0, 0.5];
+        state.rigid_bodies.push(body);
+    }
+    state.rigid_bodies.push(HavokRigidBody::new_movable(BuiltInSymbol::RigidBody.into(), 1.0, true));
+    step_native(&mut state, 0.01, 1);
+    assert_eq!(state.rigid_bodies[0].position[2], 0.5);
+    assert!((state.rigid_bodies[1].position[2] - 6.0).abs() < 1e-8);
+    assert_eq!(state.rigid_bodies[2].position[2], 4.0);
+}
+
+#[test]
+fn box_uses_the_same_support_on_impact_and_while_sliding() {
+    let mut state = chassis_on_track(false, 0.75);
+    let body = &mut state.rigid_bodies[1];
+    body.collision_hull_local.clear();
+    body.is_box = true;
+    body.inertia_half_extents = [2.0, 1.0, 0.5];
+    body.linear_velocity[0] = 3.0;
+    for _ in 0..3 {
+        step_native(&mut state, 0.01, 1);
+        let body = &state.rigid_bodies[1];
+        assert!((body.position[2] - 0.8).abs() < 1e-6);
+        assert_eq!(body.angular_velocity, [0.0; 3]);
+    }
+}
+
+#[test]
 fn resting_hull_does_not_shorten_the_step_for_a_free_body() {
     let mut state = chassis_on_track(false, 0.45);
     let mut free = HavokRigidBody::new_movable(BuiltInSymbol::RigidBody.into(), 1.0, false);
