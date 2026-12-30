@@ -72,6 +72,7 @@ fn stale_spherical_support_is_discarded_when_a_hull_becomes_driven() {
     let chassis = &mut state.rigid_bodies[1];
     chassis.driven = false;
     chassis.resting_normal = Some(RestingContact {
+        face: None,
         normal: [0.0, 0.0, 1.0],
         plane_point: [0.0; 3],
         ground_friction: 0.0,
@@ -100,6 +101,208 @@ fn a_contact_is_not_reported_again_after_the_chassis_moves_away() {
     state.rigid_bodies[1].linear_velocity[2] = -12.0;
     step_native(&mut state, 0.0254, 5);
     assert!(!state.collision_list_cache.is_empty());
+}
+
+#[test]
+fn small_box_falls_without_being_lifted_to_vehicle_height() {
+    let mut state = chassis_on_track(false, 2.0);
+    let body = &mut state.rigid_bodies[1];
+    body.collision_hull_local.clear();
+    body.is_box = true;
+    body.inertia_half_extents = [0.3, 0.3, 0.5];
+    body.linear_velocity[2] = -1.0;
+
+    step_native(&mut state, 0.0254, 5);
+    let height = state.rigid_bodies[1].position[2];
+    assert!((1.9..2.0).contains(&height), "box height: {height}");
+}
+
+#[test]
+fn flat_ground_uses_rotated_box_support_and_preserves_unknown_clearance() {
+    let mut state = HavokPhysicsState {
+        ground_z: 0.0,
+        ground_body_half_z: 4.0,
+        gravity: [0.0; 3],
+        ..Default::default()
+    };
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    for rotation in [[1.0, 0.0, 0.0, 0.0], [s, 0.0, s, 0.0]] {
+        let mut body = HavokRigidBody::new_movable(BuiltInSymbol::Model.into(), 1.0, true);
+        body.is_box = true;
+        body.orientation = rotation;
+        body.inertia_half_extents = [6.0, 1.0, 0.5];
+        state.rigid_bodies.push(body);
+    }
+    state.rigid_bodies.push(HavokRigidBody::new_movable(BuiltInSymbol::RigidBody.into(), 1.0, true));
+    step_native(&mut state, 0.01, 1);
+    assert_eq!(state.rigid_bodies[0].position[2], 0.5);
+    assert!((state.rigid_bodies[1].position[2] - 6.0).abs() < 1e-8);
+    assert_eq!(state.rigid_bodies[2].position[2], 4.0);
+}
+
+#[test]
+fn box_uses_the_same_support_on_impact_and_while_sliding() {
+    let mut state = chassis_on_track(false, 0.75);
+    let body = &mut state.rigid_bodies[1];
+    body.collision_hull_local.clear();
+    body.is_box = true;
+    body.inertia_half_extents = [2.0, 1.0, 0.5];
+    body.linear_velocity[0] = 3.0;
+    for _ in 0..3 {
+        step_native(&mut state, 0.01, 1);
+        let body = &state.rigid_bodies[1];
+        assert!((body.position[2] - 0.8).abs() < 1e-6);
+        assert_eq!(body.angular_velocity, [0.0; 3]);
+    }
+}
+
+#[test]
+fn a_box_sliding_on_a_floor_can_still_hit_a_wall() {
+    let mut state = chassis_on_track(false, 0.75);
+    let body = &mut state.rigid_bodies[1];
+    body.collision_hull_local.clear();
+    body.is_box = true;
+    body.inertia_half_extents = [0.5; 3];
+    body.linear_velocity[0] = 3.0;
+    let mesh = &mut state.collision_meshes[0];
+    mesh.vertices.extend([[1.0, -5.0, -5.0], [1.0, 5.0, -5.0], [1.0, 0.0, 5.0]]);
+    mesh.triangles.push([3, 4, 5]);
+    mesh.compute_aabb();
+    step_native(&mut state, 0.01, 1);
+    assert!(state.rigid_bodies[1].resting_normal.is_some());
+    for _ in 0..10 {
+        step_native(&mut state, 0.01, 1);
+    }
+    let body = &state.rigid_bodies[1];
+    assert!((body.position[0] - 0.2).abs() < 1e-6);
+    assert!((body.position[2] - 0.8).abs() < 1e-6);
+}
+
+fn sphere_on_track(height: f64) -> HavokPhysicsState {
+    let mut state = chassis_on_track(false, height);
+    let body = &mut state.rigid_bodies[1];
+    body.collision_hull_local.clear();
+    body.sphere_radius = Some(0.5);
+    state
+}
+
+#[test]
+fn a_fast_sphere_stays_on_its_approach_side_of_a_thin_floor() {
+    for side in [-1.0, 1.0] {
+        let mut state = sphere_on_track(side);
+        state.rigid_bodies[1].linear_velocity[2] = -110.0 * side;
+        step_native(&mut state, 0.01, 1);
+        let body = &state.rigid_bodies[1];
+        assert!((body.position[2] - 0.8 * side).abs() < 1e-6);
+        assert!(body.linear_velocity[2] * side >= -1e-6);
+    }
+}
+
+#[test]
+fn rotated_hulls_follow_the_rendered_mass_pivot() {
+    for forced in [false, true] {
+        let mut state = chassis_on_track(forced, 0.95);
+        let body = &mut state.rigid_bodies[1];
+        body.center_of_mass[2] = -0.1;
+        body.orientation = [0.0, 1.0, 0.0, 0.0];
+        step_native(&mut state, 0.01, 1);
+        assert!((state.rigid_bodies[1].position[2] - 0.97).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn upward_velocity_releases_a_cached_floor() {
+    let mut state = sphere_on_track(0.75);
+    step_native(&mut state, 0.01, 1);
+    assert!(state.rigid_bodies[1].resting_normal.is_some());
+    state.rigid_bodies[1].linear_velocity[2] = 20.0;
+    step_native(&mut state, 0.01, 1);
+    let body = &state.rigid_bodies[1];
+    assert!(body.resting_normal.is_none());
+    assert!((body.position[2] - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn flat_ground_does_not_cancel_a_primitive_launch() {
+    let mut state = sphere_on_track(0.5);
+    state.collision_meshes.clear();
+    state.ground_z = 0.0;
+    state.rigid_bodies[1].linear_velocity[2] = 20.0;
+    step_native(&mut state, 0.01, 1);
+    assert!((state.rigid_bodies[1].position[2] - 0.7).abs() < 1e-6);
+    assert!(state.rigid_bodies[1].linear_velocity[2] > 0.0);
+}
+
+#[test]
+fn an_unowned_floor_still_supports_frictional_props() {
+    let mut state = sphere_on_track(0.75);
+    state.collision_meshes[0].body_index = None;
+    state.rigid_bodies[1].friction = 0.5;
+    step_native(&mut state, 0.01, 1);
+    assert!((state.rigid_bodies[1].position[2] - 0.8).abs() < 1e-6);
+}
+
+#[test]
+fn a_sphere_leaving_the_triangle_does_not_rest_on_empty_space() {
+    let mut state = sphere_on_track(0.1);
+    let body = &mut state.rigid_bodies[1];
+    body.driven = false;
+    body.position[0] = 10.6;
+    body.linear_velocity[0] = 5.0;
+    for _ in 0..40 {
+        step_native(&mut state, 0.01, 1);
+    }
+    let body = &state.rigid_bodies[1];
+    assert!(body.position[2] < 0.0);
+    assert!(body.resting_normal.is_none());
+}
+
+#[test]
+fn invalid_indices_do_not_hide_valid_floor_faces() {
+    let mut state = sphere_on_track(0.75);
+    state.collision_meshes[0].triangles.insert(0, [0, 1, u32::MAX]);
+    step_native(&mut state, 0.01, 1);
+    assert!((state.rigid_bodies[1].position[2] - 0.8).abs() < 1e-6);
+}
+
+#[test]
+fn offset_sphere_uses_its_radius_instead_of_the_inertia_bounds() {
+    let mut state = chassis_on_track(false, 0.4);
+    let body = &mut state.rigid_bodies[1];
+    body.collision_hull_local.clear();
+    body.sphere_radius = Some(0.5);
+    body.primitive_center[2] = 0.25;
+    for _ in 0..3 {
+        step_native(&mut state, 0.01, 1);
+        assert!((state.rigid_bodies[1].position[2] - 0.55).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn passive_hull_uses_its_vertices_without_a_script_force() {
+    let mut state = chassis_on_track(false, 0.44);
+    state.rigid_bodies[1].driven = false;
+    step_native(&mut state, 0.01, 1);
+    assert!((state.rigid_bodies[1].position[2] - 0.45).abs() < 1e-6);
+}
+
+#[test]
+fn a_fast_box_contact_does_not_consume_another_bodys_time() {
+    let mut state = chassis_on_track(false, 0.81);
+    let body = &mut state.rigid_bodies[1];
+    body.collision_hull_local.clear();
+    body.is_box = true;
+    body.inertia_half_extents = [0.5; 3];
+    body.linear_velocity[2] = -30.0;
+    let mut free = HavokRigidBody::new_movable(BuiltInSymbol::RigidBody.into(), 1.0, false);
+    free.position = [0.0, 100.0, 100.0];
+    free.linear_velocity[0] = 4.0;
+    state.rigid_bodies.push(free);
+
+    step_native(&mut state, 0.005, 1);
+    assert!(!state.collision_list_cache.is_empty());
+    assert!((state.rigid_bodies[1].position[2] - 0.8).abs() < 1e-6);
+    assert!((state.rigid_bodies[2].position[0] - 0.02).abs() < 1e-6);
 }
 
 #[test]

@@ -2116,6 +2116,7 @@ impl Default for HavokCorrector {
 
 #[derive(Clone, Debug)]
 pub struct RestingContact {
+    pub face: Option<[[f64; 3]; 3]>,
     pub normal: [f64; 3],
     pub plane_point: [f64; 3],
     pub ground_friction: f64,
@@ -2159,6 +2160,8 @@ pub struct HavokRigidBody {
     pub is_convex: bool,
     /// Half-extents of the mesh bounding box, for box inertia computation.
     pub inertia_half_extents: [f64; 3],
+    pub primitive_center: [f64; 3],
+    pub sphere_radius: Option<f64>,
     /// The body's collision hull vertices in BODY-LOCAL space (relative to
     /// `position`, un-rotated by the spawn orientation). Populated for HKE movable
     /// bodies from their own collision mesh. When present, a hover vehicle
@@ -2265,6 +2268,8 @@ impl HavokRigidBody {
             is_fixed: false,
             is_convex,
             inertia_half_extents: [10.0; 3],
+            primitive_center: [0.0; 3],
+            sphere_radius: None,
             collision_hull_local: Vec::new(),
             driven: false,
             received_force: false,
@@ -2316,6 +2321,8 @@ impl HavokRigidBody {
             is_fixed: true,
             is_convex,
             inertia_half_extents: [10.0; 3],
+            primitive_center: [0.0; 3],
+            sphere_radius: None,
             collision_hull_local: Vec::new(),
             driven: false,
             received_force: false,
