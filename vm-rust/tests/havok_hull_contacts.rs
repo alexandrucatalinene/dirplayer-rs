@@ -131,6 +131,7 @@ fn flat_ground_uses_rotated_box_support_and_preserves_unknown_clearance() {
         body.is_box = true;
         body.orientation = rotation;
         body.inertia_half_extents = [6.0, 1.0, 0.5];
+        body.position[0] = 30.0 * (state.rigid_bodies.len() + 1) as f64;
         state.rigid_bodies.push(body);
     }
     state.rigid_bodies.push(HavokRigidBody::new_movable(BuiltInSymbol::RigidBody.into(), 1.0, true));
