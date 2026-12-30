@@ -220,10 +220,10 @@ fn an_unowned_floor_still_supports_frictional_props() {
 
 #[test]
 fn a_sphere_leaving_the_triangle_does_not_rest_on_empty_space() {
-    let mut state = sphere_on_track(0.75);
+    let mut state = sphere_on_track(0.1);
     let body = &mut state.rigid_bodies[1];
     body.driven = false;
-    body.position[0] = 10.1;
+    body.position[0] = 10.6;
     body.linear_velocity[0] = 5.0;
     for _ in 0..40 {
         step_native(&mut state, 0.01, 1);
@@ -231,6 +231,14 @@ fn a_sphere_leaving_the_triangle_does_not_rest_on_empty_space() {
     let body = &state.rigid_bodies[1];
     assert!(body.position[2] < 0.0);
     assert!(body.resting_normal.is_none());
+}
+
+#[test]
+fn invalid_indices_do_not_hide_valid_floor_faces() {
+    let mut state = sphere_on_track(0.75);
+    state.collision_meshes[0].triangles.insert(0, [0, 1, u32::MAX]);
+    step_native(&mut state, 0.01, 1);
+    assert!((state.rigid_bodies[1].position[2] - 0.8).abs() < 1e-6);
 }
 
 #[test]
