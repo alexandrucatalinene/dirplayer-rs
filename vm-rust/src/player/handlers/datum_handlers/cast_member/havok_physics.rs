@@ -1820,9 +1820,9 @@ fn step_single(state: &mut HavokPhysicsState, dt: f64) {
         let has_collisions = !contacts.is_empty();
         let needs_bisection = contacts.iter().any(|c| {
             let body = &state.rigid_bodies[c.body_a];
-            (!uses_hull_support(body) && !body.is_box && body.sphere_radius.is_none())
-                || c.normal_rel_vel >= REST_VEL_THRESHOLD
-                || c.body_b.is_some_and(|b| !state.rigid_bodies[b].pinned)
+            if c.body_b.is_some_and(|b| !state.rigid_bodies[b].pinned) { return true; }
+            if body.is_box || body.sphere_radius.is_some() { return false; }
+            !uses_hull_support(body) || c.normal_rel_vel >= REST_VEL_THRESHOLD
         });
 
         if !passive && needs_bisection && remaining > MIN_BISECTION_DT && retries < MAX_BISECTION_RETRIES {

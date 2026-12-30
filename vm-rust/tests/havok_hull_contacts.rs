@@ -200,6 +200,25 @@ fn passive_hull_uses_its_vertices_without_a_script_force() {
 }
 
 #[test]
+fn a_fast_box_contact_does_not_consume_another_bodys_time() {
+    let mut state = chassis_on_track(false, 0.81);
+    let body = &mut state.rigid_bodies[1];
+    body.collision_hull_local.clear();
+    body.is_box = true;
+    body.inertia_half_extents = [0.5; 3];
+    body.linear_velocity[2] = -30.0;
+    let mut free = HavokRigidBody::new_movable(BuiltInSymbol::RigidBody.into(), 1.0, false);
+    free.position = [0.0, 100.0, 100.0];
+    free.linear_velocity[0] = 4.0;
+    state.rigid_bodies.push(free);
+
+    step_native(&mut state, 0.005, 1);
+    assert!(!state.collision_list_cache.is_empty());
+    assert!((state.rigid_bodies[1].position[2] - 0.8).abs() < 1e-6);
+    assert!((state.rigid_bodies[2].position[0] - 0.02).abs() < 1e-6);
+}
+
+#[test]
 fn resting_hull_does_not_shorten_the_step_for_a_free_body() {
     let mut state = chassis_on_track(false, 0.45);
     let mut free = HavokRigidBody::new_movable(BuiltInSymbol::RigidBody.into(), 1.0, false);
