@@ -156,6 +156,27 @@ fn box_uses_the_same_support_on_impact_and_while_sliding() {
 }
 
 #[test]
+fn offset_sphere_uses_its_radius_instead_of_the_inertia_bounds() {
+    let mut state = chassis_on_track(false, 0.4);
+    let body = &mut state.rigid_bodies[1];
+    body.collision_hull_local.clear();
+    body.sphere_radius = Some(0.5);
+    body.primitive_center[2] = 0.25;
+    for _ in 0..3 {
+        step_native(&mut state, 0.01, 1);
+        assert!((state.rigid_bodies[1].position[2] - 0.55).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn passive_hull_uses_its_vertices_without_a_script_force() {
+    let mut state = chassis_on_track(false, 0.44);
+    state.rigid_bodies[1].driven = false;
+    step_native(&mut state, 0.01, 1);
+    assert!((state.rigid_bodies[1].position[2] - 0.45).abs() < 1e-6);
+}
+
+#[test]
 fn resting_hull_does_not_shorten_the_step_for_a_free_body() {
     let mut state = chassis_on_track(false, 0.45);
     let mut free = HavokRigidBody::new_movable(BuiltInSymbol::RigidBody.into(), 1.0, false);

@@ -1120,7 +1120,7 @@ impl HavokPhysicsMemberHandlers {
             // references geometry that is only stored once (e.g. the warehouse
             // crates all reuse the single "Crate01" box).
             // mesh name -> (half-extents, local centre), both Director units.
-            let mut mesh_geo: std::collections::HashMap<String, ([f64; 3], [f64; 3])> = std::collections::HashMap::new();
+            let mut mesh_geo = std::collections::HashMap::new();
             let mut fallback_geo: Option<([f64; 3], [f64; 3])> = None;
             for mesh in &hke.meshes {
                 if mesh.vertices.is_empty() { continue; }
@@ -1134,7 +1134,7 @@ impl HavokPhysicsMemberHandlers {
                 }
                 let he = [0.5*(mx[0]-mn[0]).abs(), 0.5*(mx[1]-mn[1]).abs(), 0.5*(mx[2]-mn[2]).abs()];
                 let center = [0.5*(mn[0]+mx[0]), 0.5*(mn[1]+mx[1]), 0.5*(mn[2]+mx[2])];
-                mesh_geo.insert(mesh.name.to_lowercase(), (he, center));
+                mesh_geo.insert(mesh.name.to_lowercase(), (he, center, &mesh.vertices));
                 if fallback_geo.is_none() { fallback_geo = Some((he, center)); }
             }
 
@@ -1182,10 +1182,16 @@ impl HavokPhysicsMemberHandlers {
                 // Size + inertia for movable bodies from their primitive geometry.
                 if mass > 0.0 {
                     let (he, com) = body_def.primitives.iter().find_map(|p| match &p.kind {
-                        super::hke_parser::HkePrimitiveKind::Mesh { mesh_name } =>
-                            mesh_geo.get(&mesh_name.to_lowercase()).copied().or(fallback_geo),
+                        super::hke_parser::HkePrimitiveKind::Mesh { mesh_name } => {
+                            let &(he, center, vertices) = mesh_geo.get(&mesh_name.to_lowercase())?;
+                            rb.collision_hull_local = vertices.iter().map(|v| {
+                                std::array::from_fn(|i| (v[i] as f64 + p.local_translation[i] as f64) * inv_scale)
+                            }).collect();
+                            Some((he, center))
+                        }
                         super::hke_parser::HkePrimitiveKind::Sphere { radius } => {
                             let r = (*radius as f64 * inv_scale).abs();
+                            rb.sphere_radius = (r.is_finite() && r > 0.0).then_some(r);
                             // Sphere centre offset = its primitive-local translation.
                             let lt = p.local_translation;
                             Some(([r, r, r], [lt[0] as f64*inv_scale, lt[1] as f64*inv_scale, lt[2] as f64*inv_scale]))
@@ -1194,6 +1200,7 @@ impl HavokPhysicsMemberHandlers {
                     }).or(fallback_geo).unwrap_or(([10.0; 3], [0.0; 3]));
 
                     let unit_i = super::havok_physics::box_unit_inertia(he);
+                    rb.primitive_center = com;
                     let (mut it, mut inv_it, mut inv_m) = ([0.0; 9], [0.0; 9], 0.0);
                     super::havok_physics::recompute_body_inertia(mass, unit_i, &mut it, &mut inv_it, &mut inv_m);
                     rb.inertia_half_extents = he;
@@ -1581,7 +1588,7 @@ impl HavokPhysicsMemberHandlers {
         };
 
         // Read model's initial transform + mesh bounding box + vertices/faces from W3D scene
-        let (initial_position, mesh_half_extents, mesh_vertices, mesh_faces, prim_type) = {
+        let (initial_position, mesh_half_extents, mesh_center, mesh_vertices, mesh_faces, prim_type) = {
             let member = player
                 .movie
                 .cast_manager
@@ -1636,7 +1643,7 @@ impl HavokPhysicsMemberHandlers {
                         if !n.model_resource_name.is_empty() { &n.model_resource_name }
                         else { &n.resource_name }
                     });
-                    let (half_ext, verts, faces) = res_name
+                    let (half_ext, center, verts, faces) = res_name
                         .and_then(|rn| w3d.parsed_scene.as_ref().and_then(|s| s.clod_meshes.get(rn)))
                         .map(|meshes| {
                             let (mut mn, mut mx) = ([f32::MAX; 3], [f32::MIN; 3]);
@@ -1653,9 +1660,11 @@ impl HavokPhysicsMemberHandlers {
                                 }
                             }
                             let he = [(mx[0]-mn[0]) as f64 / 2.0, (mx[1]-mn[1]) as f64 / 2.0, (mx[2]-mn[2]) as f64 / 2.0];
-                            (he, all_verts, all_faces)
+                            let center = std::array::from_fn(|i| mn[i] as f64 + he[i]);
+                            (he, center, all_verts, all_faces)
                         })
-                        .unwrap_or(([10.0, 10.0, 10.0], Vec::new(), Vec::new()));
+                        .filter(|(_, _, vertices, _)| !vertices.is_empty())
+                        .unwrap_or(([10.0; 3], [0.0; 3], Vec::new(), Vec::new()));
 
                     // Primitive kind of the model resource (#box / #sphere / …), so
                     // physics can treat a box differently from a rolling sphere.
@@ -1665,12 +1674,12 @@ impl HavokPhysicsMemberHandlers {
                         .and_then(|mr| mr.primitive_type.clone())
                         .unwrap_or_default();
 
-                    (pos, half_ext, verts, faces, prim_type)
+                    (pos, half_ext, center, verts, faces, prim_type)
                 } else {
-                    ([0.0; 3], [10.0, 10.0, 10.0], Vec::new(), Vec::new(), String::new())
+                    ([0.0; 3], [10.0; 3], [0.0; 3], Vec::new(), Vec::new(), String::new())
                 }
             } else {
-                ([0.0; 3], [10.0, 10.0, 10.0], Vec::new(), Vec::new(), String::new())
+                ([0.0; 3], [10.0; 3], [0.0; 3], Vec::new(), Vec::new(), String::new())
             }
         };
 
@@ -1691,6 +1700,8 @@ impl HavokPhysicsMemberHandlers {
         // origin for applyForceAtPoint/applyImpulse — leaving it [0,0,0] when the mesh's
         // true COM is offset (e.g. the SuperSonic car box spans z∈[0,10] → COM z=+5) makes
         // every off-centre force torque about the wrong point (lever 15 vs 10 → 1.5× error).
+        let sphere = shape_type.eq_ignore_ascii_case("sphere")
+            || (!shape_type.eq_ignore_ascii_case("box") && prim_type.eq_ignore_ascii_case("sphere"));
         let (unit_inertia, com) = if shape_type.eq_ignore_ascii_case("sphere") {
             // Sphere inertia: I = (2/5) * r² on all axes (isotropic); centred.
             let r = mesh_half_extents[0].max(mesh_half_extents[1]).max(mesh_half_extents[2]);
@@ -1742,8 +1753,17 @@ impl HavokPhysicsMemberHandlers {
         // a cube slides/tumbles, it doesn't roll. Flag it from the shape-type arg
         // (#box) or the model resource's primitive type. Spheres, cylinders/coins,
         // cars and meshes are left to roll exactly as before.
-        rb.is_box = shape_type.eq_ignore_ascii_case("box")
-            || prim_type.eq_ignore_ascii_case("box");
+        let has_bounds = !mesh_vertices.is_empty()
+            && mesh_half_extents.iter().all(|v| v.is_finite() && *v >= 0.0)
+            && mesh_half_extents.iter().any(|v| *v > 0.0);
+        rb.is_box = has_bounds && !sphere && (shape_type.eq_ignore_ascii_case("box")
+            || prim_type.eq_ignore_ascii_case("box"));
+        if has_bounds && (sphere || rb.is_box) {
+            rb.primitive_center = mesh_center;
+            if sphere {
+                rb.sphere_radius = Some(mesh_half_extents.into_iter().fold(0.0, f64::max));
+            }
+        }
         rb.inertia_half_extents = mesh_half_extents;
         rb.unit_inertia_tensor = unit_inertia;
         // The mesh-derived local COM is the lever origin for force/impulse-at-point. The
@@ -1777,8 +1797,7 @@ impl HavokPhysicsMemberHandlers {
         // the node origin, which is the body position) and welded, since the
         // narrow phase samples them per triangle per step. HKE-authored movable
         // bodies populate the same field from their HKE mesh.
-        let wants_primitive = shape_type.eq_ignore_ascii_case("box")
-            || shape_type.eq_ignore_ascii_case("sphere");
+        let wants_primitive = sphere || havok.state.rigid_bodies[new_rb_index].is_box;
         if !wants_primitive && !mesh_vertices.is_empty() {
             let mut welded: Vec<[f64; 3]> = Vec::new();
             let mut seen: std::collections::HashSet<(i64, i64, i64)> = std::collections::HashSet::new();
