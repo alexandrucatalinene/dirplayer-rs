@@ -538,8 +538,16 @@ pub fn find_ground_z(
     y: f64,
     max_z: f64,
 ) -> Option<f64> {
+    ground_below(meshes, bodies, x, y, max_z, |_| true)
+}
+
+fn ground_below(
+    meshes: &[CollisionMesh], bodies: &[HavokRigidBody], x: f64, y: f64, max_z: f64,
+    enabled: impl Fn(&HavokRigidBody) -> bool,
+) -> Option<f64> {
     let mut best: Option<f64> = None;
     for mesh in meshes {
+        if mesh.body_index.and_then(|i| bodies.get(i)).is_some_and(|b| !enabled(b)) { continue; }
         if mesh.body_index.is_some_and(|owner| !bodies.get(owner).is_some_and(|body| body.pinned)) {
             continue;
         }
@@ -556,7 +564,7 @@ pub fn find_ground_z(
 }
 
 /// World-space velocity of a point rigidly attached to `rb`:
-/// `v = v_linear + omega × (point - position)`. Used to capture the true impact
+/// `v = v_linear + omega × (point - world_com)`. Used to capture the true impact
 /// (closing) speed at a contact point for the collision callback's 5th argument.
 #[inline]
 pub fn body_point_velocity(rb: &crate::player::cast_member::HavokRigidBody, point: V3) -> V3 {
@@ -1668,6 +1676,10 @@ pub fn step_native(state: &mut HavokPhysicsState, time_increment: f64, num_sub_s
     state.sim_time += time_increment;
 }
 
+fn disabled(state: &HavokPhysicsState, a: Symbol, b: Symbol) -> bool {
+    state.disabled_collision_pairs.iter().any(|&pair| pair == (a, b) || pair == (b, a))
+}
+
 fn passive_scene(state: &HavokPhysicsState) -> bool {
     state.springs.is_empty() && state.linear_dashpots.is_empty() && state.angular_dashpots.is_empty()
 }
@@ -1721,9 +1733,9 @@ fn step_single(state: &mut HavokPhysicsState, dt: f64) {
             continue;
         }
 
-        let ground_friction = c.body_b
-            .map(|idx| state.rigid_bodies[idx].friction)
-            .unwrap_or(0.5);
+        let owner = c.body_b.map(|idx| &state.rigid_bodies[idx]);
+        let ground_friction = owner.map_or(0.5, |b| b.friction);
+        let owner = owner.map(|b| b.name);
         let rb = &mut state.rigid_bodies[c.body_a];
         if !rb.pinned && rb.inverse_mass > 0.0 {
             let vn = rb.linear_velocity[0] * c.normal[0]
@@ -1742,6 +1754,7 @@ fn step_single(state: &mut HavokPhysicsState, dt: f64) {
                 && vn > -10.0 && vn <= 1e-6 && !uses_hull_support(rb) {
                 if let Some(m) = c.mesh_index.and_then(|i| state.collision_meshes.get(i)) {
                     rb.resting_normal = Some(crate::player::cast_member::RestingContact {
+                        owner,
                         face: c.face.and_then(|indices| m.triangle(indices)),
                         normal: c.normal,
                         plane_point: c.point,
@@ -1835,12 +1848,13 @@ fn apply_ground_constraints(state: &mut HavokPhysicsState) {
             // resting on) is below that by definition.
             let above_origin = terrain_support(body, [0.0, 0.0, -1.0]).unwrap_or(state.ground_body_half_z);
             let search_ceiling = pos[2] + above_origin;
-            if let Some(ground_z) = find_ground_z(
+            if let Some(ground_z) = ground_below(
                 &state.collision_meshes,
                 &state.rigid_bodies,
                 pos[0],
                 pos[1],
                 search_ceiling,
+                |owner| !disabled(state, body.name, owner.name),
             ) {
                 let body_bottom = pos[2] - below_origin;
                 // Safety net: only clamp if body penetrates MORE than 5 units below ground.
@@ -1903,7 +1917,8 @@ fn apply_surface_contacts(state: &mut HavokPhysicsState, dt: f64) {
 
     for bi in 0..state.rigid_bodies.len() {
         let Some(rc) = &state.rigid_bodies[bi].resting_normal else { continue };
-        if uses_hull_support(&state.rigid_bodies[bi]) {
+        if uses_hull_support(&state.rigid_bodies[bi])
+            || rc.owner.is_some_and(|name| disabled(state, state.rigid_bodies[bi].name, name)) {
             state.rigid_bodies[bi].resting_normal = None;
             continue;
         }
@@ -1957,38 +1972,29 @@ fn apply_surface_contacts(state: &mut HavokPhysicsState, dt: f64) {
             rb.force[2] -= fn_ * n[2];
         }
 
-        // Tangential velocity
-        let tv = [
-            rb.linear_velocity[0] - vn.max(0.0)*n[0],
-            rb.linear_velocity[1] - vn.max(0.0)*n[1],
-            rb.linear_velocity[2] - vn.max(0.0)*n[2],
-        ];
-        let t_speed = v3_len(tv);
-
-        // Sliding friction with rolling cap
-        let g_n = g[0]*n[0] + g[1]*n[1] + g[2]*n[2];
-        let g_tan = v3_len([g[0]-g_n*n[0], g[1]-g_n*n[1], g[2]-g_n*n[2]]);
         let mu = rb.friction * ground_friction;
-        if mu > 0.0 && t_speed > 1e-6 {
-            let max_rolling = (2.0/7.0) * g_tan;
-            let eff_friction = (mu * g_n.abs()).min(max_rolling);
-            let friction_decel = eff_friction * dt;
-            let factor = if friction_decel >= t_speed { 0.0 } else { 1.0 - friction_decel / t_speed };
-            rb.linear_velocity[0] = n[0]*vn.max(0.0) + tv[0]*factor;
-            rb.linear_velocity[1] = n[1]*vn.max(0.0) + tv[1]*factor;
-            rb.linear_velocity[2] = n[2]*vn.max(0.0) + tv[2]*factor;
-        }
-
-        // Rolling angular velocity for ALL resting balls: ω = v/r
-        if !rb.is_box && t_speed > 1e-6 && body_radius > 0.01 {
-            let cur_tv = [
-                rb.linear_velocity[0] - vn.max(0.0)*n[0],
-                rb.linear_velocity[1] - vn.max(0.0)*n[1],
-                rb.linear_velocity[2] - vn.max(0.0)*n[2],
-            ];
-            let cur_speed = v3_len(cur_tv);
-            let vd = [tv[0]/t_speed, tv[1]/t_speed, tv[2]/t_speed];
-            rb.angular_velocity = v3_scale(v3_cross(n, vd), cur_speed / body_radius);
+        if mu <= 0.0 { continue; }
+        let load = (-v3_dot(g, n)).max(0.0) * dt;
+        if let Some(radius) = rb.sphere_radius {
+            let point = v3_sub(v3_add(rb.position, offset), v3_scale(n, radius));
+            let velocity = body_point_velocity(rb, point);
+            let slip = v3_sub(velocity, v3_scale(n, v3_dot(velocity, n)));
+            let speed = v3_len(slip);
+            if speed <= 1e-8 { continue; }
+            let direction = v3_scale(slip, 1.0 / speed);
+            let arm = v3_cross(contact_arm(rb, point), direction);
+            let spin = mat3_transform(world_inv_inertia(rb), arm);
+            let inverse_mass = rb.inverse_mass + v3_dot(arm, spin);
+            if inverse_mass <= 1e-10 { continue; }
+            let impulse = (speed / inverse_mass).min(mu * load * rb.mass);
+            rb.linear_velocity = v3_sub(rb.linear_velocity, v3_scale(direction, impulse * rb.inverse_mass));
+            rb.angular_velocity = v3_sub(rb.angular_velocity, v3_scale(spin, impulse));
+        } else if !rb.driven {
+            let tangent = v3_sub(rb.linear_velocity, v3_scale(n, vn.max(0.0)));
+            let speed = v3_len(tangent);
+            if speed > 1e-8 {
+                rb.linear_velocity = v3_sub(rb.linear_velocity, v3_scale(tangent, (mu * load / speed).min(1.0)));
+            }
         }
     }
 }
@@ -2037,6 +2043,8 @@ fn detect_all_collisions(state: &HavokPhysicsState, probe: Option<usize>) -> Vec
     let passive_scene = passive_scene(state);
 
     for bi in 0..state.rigid_bodies.len() {
+        if state.collision_meshes.is_empty() { break; }
+        if probe.is_some_and(|index| index != bi) { continue; }
         let rb = &state.rigid_bodies[bi];
         if rb.pinned || !rb.active || rb.inverse_mass <= 0.0 { continue; }
         if rb.resting_normal.is_some() && !rb.is_box && rb.sphere_radius.is_none() { continue; }
@@ -2078,6 +2086,7 @@ fn detect_all_collisions(state: &HavokPhysicsState, probe: Option<usize>) -> Vec
         // from coplanar triangles (e.g. two triangles forming a box face).
         let mut best: Option<CollisionContact> = None;
         for c in contacts {
+            if c.body_b.is_some_and(|i| disabled(state, rb.name, state.rigid_bodies[i].name)) { continue; }
             // Skip upward-facing ground contacts for unowned scenery meshes when
             // a driven body handles ground via hover forces. Box-stacking
             // objects must keep these or they fall through the floor.

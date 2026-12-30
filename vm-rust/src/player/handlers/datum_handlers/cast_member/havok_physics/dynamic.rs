@@ -147,7 +147,10 @@ fn first_impact(state: &HavokPhysicsState, index: usize) -> Option<(f64, Collisi
     };
     let mut best = None;
     for (mi, mesh) in state.collision_meshes.iter().enumerate() {
-        if mesh.body_index.is_some_and(|i| !state.rigid_bodies.get(i).is_some_and(|owner| owner.pinned)) { continue; }
+        if let Some(i) = mesh.body_index {
+            let Some(owner) = state.rigid_bodies.get(i) else { continue };
+            if !owner.pinned || disabled(state, b.name, owner.name) { continue; }
+        }
         if (0..3).any(|k| mesh.aabb_max[k] < min[k] || mesh.aabb_min[k] > max[k]) { continue; }
         for &face in &mesh.triangles {
             let Some([a, u, v]) = mesh.triangle(face) else { continue };
@@ -217,7 +220,7 @@ pub(super) fn append_contacts(state: &HavokPhysicsState, probe: Option<usize>, o
                 if first.index != index && second.index != index { continue; }
             } else if !a.active && !b.active { continue; }
             if (0..3).any(|k| first.max[k] < second.min[k] || second.max[k] < first.min[k]) { continue; }
-            if state.disabled_collision_pairs.iter().any(|&pair| pair == (a.name, b.name) || pair == (b.name, a.name)) { continue; }
+            if disabled(state, a.name, b.name) { continue; }
             let Some((point, normal, depth)) = first.contact(second) else { continue };
             if !depth.is_finite() || depth < 0.0 || !point.iter().all(|v| v.is_finite())
                 || !(0.999..=1.001).contains(&v3_len_sq(normal)) { continue; }

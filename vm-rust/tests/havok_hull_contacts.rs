@@ -72,6 +72,7 @@ fn stale_spherical_support_is_discarded_when_a_hull_becomes_driven() {
     let chassis = &mut state.rigid_bodies[1];
     chassis.driven = false;
     chassis.resting_normal = Some(RestingContact {
+        owner: None,
         face: None,
         normal: [0.0, 0.0, 1.0],
         plane_point: [0.0; 3],

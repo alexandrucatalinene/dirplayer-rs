@@ -69,6 +69,7 @@ fn setup() -> (TestPlayer, DatumRef) {
         rb.active = true;
         rb.driven = true;
         rb.resting_normal = Some(RestingContact {
+            owner: None,
             face: None,
             normal: [0., 0.8, 0.6],
             plane_point: [0., 2., -506.],

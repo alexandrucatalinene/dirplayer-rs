@@ -1,4 +1,14 @@
-# Havok: dynamic collision work after terrain support
+# Havok: dynamic contacts and terrain sweeps
+
+## Implementation and limits
+
+Stage 3 uses conservative posed bounds followed by Parry sphere queries, clipped oriented-box SAT manifolds or convex support-map GJK/EPA. The box solver uses one averaged contact point with the deepest overlap. Flat or underspecified hulls use bounded boxes. Static terrain remains a triangle mesh. Passive pairs work without scenery; driven bodies and spring/dashpot simulation retain their existing exclusions. Relocation checks the requested pose, never its trajectory.
+
+Stage 4 integrates each requested interval once. Contact velocities and impulses use the mass pivot, world inverse inertia and separate normal and slip directions. Restitution applies on the first pass only; positional correction does not drive another bounce. The solver allows 16 passes. The outer step reports the strongest contact per ordered pair, clearing on the next step.
+
+Fast translation across static triangle planes uses the earliest shape cast and advances the remaining time after impact, up to four impacts per body per substep. At the cap the body stops at the last safe pose for that interval. Sweeps use the integrated orientation; pure rotation, glancing paths that never cross the face plane, and dynamic-vs-dynamic tunneling still rely on discrete substeps. This is not general continuous collision detection. Remaining comparison targets include angular sweeps, persistent multi-point manifolds, large pile scaling and Director reference traces.
+
+## Original design and regression checklist
 
 Goal: match Director playback, not just a plausible physical simulation. Keep the two stages below independently reviewable. The entry points are in `vm-rust/src/player/handlers/datum_handlers/cast_member/havok_physics.rs` unless noted. Capture a failing movie trace or native fixture before changing a path.
 
