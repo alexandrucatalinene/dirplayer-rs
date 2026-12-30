@@ -178,6 +178,61 @@ fn a_box_sliding_on_a_floor_can_still_hit_a_wall() {
     assert!((body.position[2] - 0.8).abs() < 1e-6);
 }
 
+fn sphere_on_track(height: f64) -> HavokPhysicsState {
+    let mut state = chassis_on_track(false, height);
+    let body = &mut state.rigid_bodies[1];
+    body.collision_hull_local.clear();
+    body.sphere_radius = Some(0.5);
+    state
+}
+
+#[test]
+fn upward_velocity_releases_a_cached_floor() {
+    let mut state = sphere_on_track(0.75);
+    step_native(&mut state, 0.01, 1);
+    assert!(state.rigid_bodies[1].resting_normal.is_some());
+    state.rigid_bodies[1].linear_velocity[2] = 20.0;
+    step_native(&mut state, 0.01, 1);
+    let body = &state.rigid_bodies[1];
+    assert!(body.resting_normal.is_none());
+    assert!((body.position[2] - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn flat_ground_does_not_cancel_a_primitive_launch() {
+    let mut state = sphere_on_track(0.5);
+    state.collision_meshes.clear();
+    state.ground_z = 0.0;
+    state.rigid_bodies[1].linear_velocity[2] = 20.0;
+    step_native(&mut state, 0.01, 1);
+    assert!((state.rigid_bodies[1].position[2] - 0.7).abs() < 1e-6);
+    assert!(state.rigid_bodies[1].linear_velocity[2] > 0.0);
+}
+
+#[test]
+fn an_unowned_floor_still_supports_frictional_props() {
+    let mut state = sphere_on_track(0.75);
+    state.collision_meshes[0].body_index = None;
+    state.rigid_bodies[1].friction = 0.5;
+    step_native(&mut state, 0.01, 1);
+    assert!((state.rigid_bodies[1].position[2] - 0.8).abs() < 1e-6);
+}
+
+#[test]
+fn a_sphere_leaving_the_triangle_does_not_rest_on_empty_space() {
+    let mut state = sphere_on_track(0.75);
+    let body = &mut state.rigid_bodies[1];
+    body.driven = false;
+    body.position[0] = 10.1;
+    body.linear_velocity[0] = 5.0;
+    for _ in 0..40 {
+        step_native(&mut state, 0.01, 1);
+    }
+    let body = &state.rigid_bodies[1];
+    assert!(body.position[2] < 0.0);
+    assert!(body.resting_normal.is_none());
+}
+
 #[test]
 fn offset_sphere_uses_its_radius_instead_of_the_inertia_bounds() {
     let mut state = chassis_on_track(false, 0.4);
