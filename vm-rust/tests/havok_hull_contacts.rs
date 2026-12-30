@@ -187,6 +187,30 @@ fn sphere_on_track(height: f64) -> HavokPhysicsState {
 }
 
 #[test]
+fn a_fast_sphere_stays_on_its_approach_side_of_a_thin_floor() {
+    for side in [-1.0, 1.0] {
+        let mut state = sphere_on_track(side);
+        state.rigid_bodies[1].linear_velocity[2] = -110.0 * side;
+        step_native(&mut state, 0.01, 1);
+        let body = &state.rigid_bodies[1];
+        assert!((body.position[2] - 0.8 * side).abs() < 1e-6);
+        assert!(body.linear_velocity[2] * side >= -1e-6);
+    }
+}
+
+#[test]
+fn rotated_hulls_follow_the_rendered_mass_pivot() {
+    for forced in [false, true] {
+        let mut state = chassis_on_track(forced, 0.95);
+        let body = &mut state.rigid_bodies[1];
+        body.center_of_mass[2] = -0.1;
+        body.orientation = [0.0, 1.0, 0.0, 0.0];
+        step_native(&mut state, 0.01, 1);
+        assert!((state.rigid_bodies[1].position[2] - 0.97).abs() < 1e-6);
+    }
+}
+
+#[test]
 fn upward_velocity_releases_a_cached_floor() {
     let mut state = sphere_on_track(0.75);
     step_native(&mut state, 0.01, 1);
