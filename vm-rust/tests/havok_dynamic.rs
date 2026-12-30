@@ -95,6 +95,37 @@ fn tetrahedron_excludes_empty_bounds_and_accepts_inside_sphere() {
 }
 
 #[test]
+fn a_centered_hit_uses_the_mass_pivot_not_the_model_origin() {
+    let mut s = pair(2.1);
+    for b in &mut s.rigid_bodies {
+        b.primitive_center[1] = 2.0;
+        b.center_of_mass = b.primitive_center;
+    }
+    s.rigid_bodies[0].linear_velocity[0] = 3.0;
+    step_native(&mut s, 0.05, 1);
+    for b in &s.rigid_bodies { assert!(b.angular_velocity[2].abs() < 1e-8); }
+}
+
+#[test]
+fn sliding_contact_cannot_create_kinetic_energy() {
+    let mut s = pair(2.1);
+    for b in &mut s.rigid_bodies {
+        b.friction = 2.0;
+        b.inverse_inertia_tensor = [10.,0.,0., 0.,10.,0., 0.,0.,10.];
+    }
+    s.rigid_bodies[0].position[1] = -0.15;
+    s.rigid_bodies[0].linear_velocity = [3.,3.,0.];
+    step_native(&mut s, 0.05, 1);
+    let mut energy = 0.0;
+    for b in &s.rigid_bodies {
+        energy += 0.5 * b.mass * b.linear_velocity.iter().map(|x| x*x).sum::<f64>();
+        energy += 0.05 * b.angular_velocity.iter().map(|x| x*x).sum::<f64>();
+        assert!(b.angular_velocity[2].abs() > 0.01);
+    }
+    assert!(energy <= 9.0, "energy after sliding: {energy}");
+}
+
+#[test]
 fn two_sleepers_or_script_driven_bodies_do_not_exchange_impulses() {
     let mut s = pair(1.0);
     for b in &mut s.rigid_bodies { b.active = false; }
