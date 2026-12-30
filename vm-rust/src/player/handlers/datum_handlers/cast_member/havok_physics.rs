@@ -54,8 +54,7 @@ pub fn body_blocked_at(state: &mut HavokPhysicsState, body_idx: usize, pos: V3, 
     let involves = |c: &CollisionContact| c.body_a == body_idx || c.body_b == Some(body_idx);
     let blocked = {
         let s: &HavokPhysicsState = state;
-        detect_all_collisions(s, false).iter().any(|c| involves(c) && c.depth > tol)
-            || detect_body_body_collisions(s).iter().any(|c| involves(c) && c.depth > tol)
+        detect_all_collisions(s, Some(body_idx)).iter().any(|c| involves(c) && c.depth > tol)
     };
     state.rigid_bodies[body_idx].position = saved_pos;
     state.rigid_bodies[body_idx].orientation = saved_orient;
@@ -1839,7 +1838,7 @@ fn step_single(state: &mut HavokPhysicsState, dt: f64) {
         apply_surface_contacts(state, remaining);
 
         // Phase 5: Detect transient collisions (body vs static mesh)
-        let contacts = detect_all_collisions(state, true);
+        let contacts = detect_all_collisions(state, None);
         let has_collisions = !contacts.is_empty();
         let needs_bisection = contacts.iter().any(|c| {
             let body = &state.rigid_bodies[c.body_a];
@@ -2208,61 +2207,7 @@ fn apply_surface_contacts(state: &mut HavokPhysicsState, dt: f64) {
     }
 }
 
-/// Dynamic-vs-dynamic collision using an axis-aligned box approximation around
-/// each body's COM. Resolves along the axis of least penetration (minimum
-/// translation vector), which is stable for the near-axis-aligned crates in the
-/// warehouse demo. Returns one contact per overlapping pair.
-fn detect_body_body_collisions(state: &HavokPhysicsState) -> Vec<CollisionContact> {
-    let mut out = Vec::new();
-    let n = state.rigid_bodies.len();
-    for i in 0..n {
-        let a = &state.rigid_bodies[i];
-        if a.pinned || a.inverse_mass <= 0.0 || a.driven { continue; }
-        let ca = v3_add(a.position, quat_rotate_v(a.orientation, a.center_of_mass));
-        for j in (i+1)..n {
-            let b = &state.rigid_bodies[j];
-            if b.pinned || b.inverse_mass <= 0.0 || b.driven { continue; }
-            // At least one body must be awake — two sleeping bodies in resting
-            // contact must NOT interact, or the whole stack would wake itself.
-            if !a.active && !b.active { continue; }
-            let cb = v3_add(b.position, quat_rotate_v(b.orientation, b.center_of_mass));
-
-            // Per-axis overlap of the two AABBs (half-extents summed).
-            let mut min_overlap = f64::MAX;
-            let mut axis = 0usize;
-            let mut sep = false;
-            for k in 0..3 {
-                let sum = a.inertia_half_extents[k] + b.inertia_half_extents[k];
-                let d = ca[k] - cb[k];
-                let ov = sum - d.abs();
-                if ov <= -CONTACT_MARGIN { sep = true; break; }
-                if ov < min_overlap { min_overlap = ov; axis = k; }
-            }
-            if sep { continue; }
-
-            // Normal points from B toward A along the least-penetrated axis.
-            let mut normal = [0.0; 3];
-            normal[axis] = if ca[axis] - cb[axis] >= 0.0 { 1.0 } else { -1.0 };
-            let point = v3_scale(v3_add(ca, cb), 0.5);
-            // Closing speed between the two bodies at the contact point, captured
-            // before resolution (impact speed for the collision callback).
-            let va = body_point_velocity(a, point);
-            let vb = body_point_velocity(b, point);
-            let nrv = ((va[0]-vb[0])*normal[0] + (va[1]-vb[1])*normal[1] + (va[2]-vb[2])*normal[2]).abs();
-            out.push(CollisionContact {
-                body_a: i,
-                body_b: Some(j),
-                point,
-                normal,
-                depth: min_overlap,
-                face: None,
-                mesh_index: None,
-                normal_rel_vel: nrv,
-            });
-        }
-    }
-    out
-}
+mod dynamic;
 
 fn uses_hull_support(body: &HavokRigidBody) -> bool {
     !body.is_box && body.sphere_radius.is_none() && !body.collision_hull_local.is_empty()
@@ -2292,8 +2237,8 @@ fn terrain_support(body: &HavokRigidBody, normal: V3) -> Option<f64> {
 }
 
 /// Detect all transient collisions (body vs static mesh walls/obstacles).
-fn detect_all_collisions(state: &HavokPhysicsState, integrated: bool) -> Vec<CollisionContact> {
-    if state.collision_meshes.is_empty() { return Vec::new(); }
+fn detect_all_collisions(state: &HavokPhysicsState, probe: Option<usize>) -> Vec<CollisionContact> {
+    let integrated = probe.is_none();
 
     let mut all_contacts = Vec::new();
 
@@ -2380,13 +2325,9 @@ fn detect_all_collisions(state: &HavokPhysicsState, integrated: bool) -> Vec<Col
         }
     }
 
-    // Dynamic body vs dynamic body (axis-aligned box approximation) — passive
-    // scenes only. This is what keeps a stack of crates standing. SuperSonic-
-    // style scenes have no dynamic-vs-dynamic stacks and were tuned without it.
-    if passive_scene {
-        all_contacts.extend(detect_body_body_collisions(state));
+    if passive_scene || probe.is_some() {
+        dynamic::append_contacts(state, probe, &mut all_contacts);
     }
-
     all_contacts
 }
 
