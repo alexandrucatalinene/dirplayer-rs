@@ -511,6 +511,7 @@ pub struct CollisionContact {
     /// real surface model name (e.g. "GraficaStradaZona01") instead of a generic
     /// fallback when `body_b` is None.
     pub mesh_index: Option<usize>,
+    pub face: Option<[u32; 3]>,
     /// Closing speed (|normal relative velocity|) captured PRE-resolution. The
     /// Havok Xtra passes this to collision callbacks as the 5th argument (the
     /// impact speed used for damage/sound) and gates the callback on the
@@ -617,6 +618,10 @@ pub fn detect_body_contacts(
                 normal = v3_neg(normal);
                 dist = -dist;
             }
+            if body.resting_normal.as_ref().is_some_and(|rc| {
+                v3_dot(rc.normal, normal) > 0.999999
+                    && v3_dot(v3_sub(rc.plane_point, v0), normal).abs() < 1e-6
+            }) { continue; }
             let proj = v3_sub(pos, v3_scale(normal, dist));
             let inside_face = pt_in_tri_3d(proj, v0, v1, v2);
             if !inside_face && !passive { continue; }
@@ -646,6 +651,7 @@ pub fn detect_body_contacts(
                         point: proj,
                         normal,
                         depth,
+                        face: Some(*tri),
                         mesh_index: Some(mesh_idx),
                         normal_rel_vel: nrv,
                     });
@@ -683,6 +689,7 @@ pub fn detect_body_contacts(
                             point: closest,
                             normal: n,
                             depth,
+                            face: None,
                             mesh_index: Some(mesh_idx),
                             normal_rel_vel: nrv,
                         });
@@ -786,6 +793,7 @@ fn detect_hull_contacts(
                     point: best_pt,
                     normal,
                     depth,
+                    face: None,
                     mesh_index: Some(mesh_idx),
                     normal_rel_vel: nrv,
                 });
@@ -1910,8 +1918,9 @@ fn step_single(state: &mut HavokPhysicsState, dt: f64) {
                         // Resting contact only for a body resting on another
                         // body's OWNED static mesh (SuperSonic car on terrain).
                         if c.body_b.is_some() && c.normal[2] > 0.01 && vn.abs() < 10.0 && !uses_hull_support(rb) {
-                            if let Some(m) = state.collision_meshes.iter().find(|m| m.body_index == c.body_b) {
+                            if let Some(m) = c.mesh_index.and_then(|i| state.collision_meshes.get(i)) {
                                 rb.resting_normal = Some(crate::player::cast_member::RestingContact {
+                                    face: c.face.map(|indices| indices.map(|i| m.vertices[i as usize])),
                                     normal: c.normal,
                                     plane_point: c.point,
                                     ground_friction,
@@ -2101,8 +2110,11 @@ fn apply_surface_contacts(state: &mut HavokPhysicsState, dt: f64) {
         let offset = primitive_offset(body);
         let pos = v3_add(body.position, offset);
 
-        // Check if ball is still within the mesh AABB (on the platform)
-        if pos[0] < rc.aabb_min[0] || pos[0] > rc.aabb_max[0]
+        let left_face = rc.face.is_some_and(|[a, b, c]| {
+            let distance = v3_dot(v3_sub(pos, rc.plane_point), n);
+            !pt_in_tri_3d(v3_sub(pos, v3_scale(n, distance)), a, b, c)
+        });
+        if left_face || pos[0] < rc.aabb_min[0] || pos[0] > rc.aabb_max[0]
             || pos[1] < rc.aabb_min[1] || pos[1] > rc.aabb_max[1] {
             // Left the platform edge — free fall
             state.rigid_bodies[bi].resting_normal = None;
@@ -2221,6 +2233,7 @@ fn detect_body_body_collisions(state: &HavokPhysicsState) -> Vec<CollisionContac
                 point,
                 normal,
                 depth: min_overlap,
+                face: None,
                 mesh_index: None,
                 normal_rel_vel: nrv,
             });
@@ -2269,8 +2282,7 @@ fn detect_all_collisions(state: &HavokPhysicsState) -> Vec<CollisionContact> {
     for bi in 0..state.rigid_bodies.len() {
         let rb = &state.rigid_bodies[bi];
         if rb.pinned || !rb.active || rb.inverse_mass <= 0.0 { continue; }
-        // Skip bodies in resting contact — handled by apply_surface_contacts
-        if rb.resting_normal.is_some() { continue; }
+        if rb.resting_normal.is_some() && !rb.is_box && rb.sphere_radius.is_none() { continue; }
 
         // Per-body decision: a DRIVEN body (the SuperSonic / car-demo car, which
         // receives hover/drive forces) keeps the original collision path it was

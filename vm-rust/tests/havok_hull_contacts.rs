@@ -72,6 +72,7 @@ fn stale_spherical_support_is_discarded_when_a_hull_becomes_driven() {
     let chassis = &mut state.rigid_bodies[1];
     chassis.driven = false;
     chassis.resting_normal = Some(RestingContact {
+        face: None,
         normal: [0.0, 0.0, 1.0],
         plane_point: [0.0; 3],
         ground_friction: 0.0,
@@ -153,6 +154,28 @@ fn box_uses_the_same_support_on_impact_and_while_sliding() {
         assert!((body.position[2] - 0.8).abs() < 1e-6);
         assert_eq!(body.angular_velocity, [0.0; 3]);
     }
+}
+
+#[test]
+fn a_box_sliding_on_a_floor_can_still_hit_a_wall() {
+    let mut state = chassis_on_track(false, 0.75);
+    let body = &mut state.rigid_bodies[1];
+    body.collision_hull_local.clear();
+    body.is_box = true;
+    body.inertia_half_extents = [0.5; 3];
+    body.linear_velocity[0] = 3.0;
+    let mesh = &mut state.collision_meshes[0];
+    mesh.vertices.extend([[1.0, -5.0, -5.0], [1.0, 5.0, -5.0], [1.0, 0.0, 5.0]]);
+    mesh.triangles.push([3, 4, 5]);
+    mesh.compute_aabb();
+    step_native(&mut state, 0.01, 1);
+    assert!(state.rigid_bodies[1].resting_normal.is_some());
+    for _ in 0..10 {
+        step_native(&mut state, 0.01, 1);
+    }
+    let body = &state.rigid_bodies[1];
+    assert!((body.position[0] - 0.2).abs() < 1e-6);
+    assert!((body.position[2] - 0.8).abs() < 1e-6);
 }
 
 #[test]
